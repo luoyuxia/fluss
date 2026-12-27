@@ -1226,6 +1226,21 @@ public final class Replica {
                         () ->
                                 delayedWriteManager.checkAndCompleteAsync(
                                         new DelayedTableBucketKey(tableBucket)));
+                KvTablet recoveredKv = kvTablet;
+                deletionVectorManager.setChangeReader(
+                        (startOffset, endOffset, tempDir, consumer) -> {
+                            try (RemoteLogFetcher remoteLogFetcher =
+                                    createRemoteLogFetcher(tempDir)) {
+                                createKvRecoverHelper(
+                                                recoveredKv,
+                                                recoveryTableInfo,
+                                                startOffset,
+                                                null,
+                                                null,
+                                                remoteLogFetcher)
+                                        .readChanges(endOffset, consumer);
+                            }
+                        });
                 // a retried write is acknowledged even if the high watermark never advances again
                 deletionVectorManager.requestApplyCommittedDeletes();
             }
@@ -1349,6 +1364,36 @@ public final class Replica {
         }
     }
 
+    private RemoteLogFetcher createRemoteLogFetcher(File dir) {
+        // Temp directory is created lazily on first fetch().
+        return new RemoteLogFetcher(
+                remoteLogManager,
+                tableBucket,
+                dir,
+                snapshotContext.remoteLogPrefetchNumInRecoverKv(),
+                snapshotContext.remoteLogDownloadThreadsInRecoverKv());
+    }
+
+    private KvRecoverHelper createKvRecoverHelper(
+            KvTablet kvTablet,
+            TableInfo recoveryTableInfo,
+            long startRecoverLogOffset,
+            @Nullable Long rowCount,
+            @Nullable AutoIncIDRange autoIncIDRange,
+            RemoteLogFetcher remoteLogFetcher) {
+        return new KvRecoverHelper(
+                kvTablet,
+                logTablet,
+                startRecoverLogOffset,
+                rowCount,
+                autoIncIDRange,
+                snapshotContext.maxFetchLogSizeInRecoverKv(),
+                recoveryTableInfo,
+                schemaGetter,
+                remoteLogFetcher,
+                isHistoricalPartition());
+    }
+
     private void recoverKvTablet(
             TableInfo recoveryTableInfo,
             long startRecoverLogOffset,
@@ -1357,31 +1402,16 @@ public final class Replica {
         long start = clock.milliseconds();
         checkNotNull(kvTablet, "kv tablet should not be null.");
         try {
-            // Temp directory is created lazily on first fetch().
-            RemoteLogFetcher remoteLogFetcher =
-                    new RemoteLogFetcher(
-                            remoteLogManager,
-                            tableBucket,
-                            logTablet.getLogDir(),
-                            snapshotContext.remoteLogPrefetchNumInRecoverKv(),
-                            snapshotContext.remoteLogDownloadThreadsInRecoverKv());
-
-            try {
-                KvRecoverHelper kvRecoverHelper =
-                        new KvRecoverHelper(
+            try (RemoteLogFetcher remoteLogFetcher =
+                    createRemoteLogFetcher(logTablet.getLogDir())) {
+                createKvRecoverHelper(
                                 kvTablet,
-                                logTablet,
+                                recoveryTableInfo,
                                 startRecoverLogOffset,
                                 rowCount,
                                 autoIncIDRange,
-                                snapshotContext.maxFetchLogSizeInRecoverKv(),
-                                recoveryTableInfo,
-                                schemaGetter,
-                                remoteLogFetcher,
-                                isHistoricalPartition());
-                kvRecoverHelper.recover();
-            } finally {
-                remoteLogFetcher.close();
+                                remoteLogFetcher)
+                        .recover();
             }
         } catch (Exception e) {
             throw new KvStorageException(
@@ -2122,6 +2152,16 @@ public final class Replica {
                             return checkNotNull(kvTablet).getDeletionVectorManager();
                         });
         return checkNotNull(deletionVectorManager).getDeletionVectors(requestedSnapshotId);
+    }
+
+    /** Loads the latest lake snapshot in the background, if this leader has deletion vectors. */
+    public void requestLoadLatestLakeSnapshot() {
+        KvTablet currentKv = kvTablet;
+        DeletionVectorManager deletionVectorManager =
+                currentKv == null ? null : currentKv.getDeletionVectorManager();
+        if (deletionVectorManager != null) {
+            deletionVectorManager.requestLoadLatestSnapshot();
+        }
     }
 
     public DefaultValueRecordBatch limitKvScan(int limit) {
