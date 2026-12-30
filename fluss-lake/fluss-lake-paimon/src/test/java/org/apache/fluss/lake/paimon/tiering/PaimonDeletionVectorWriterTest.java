@@ -37,7 +37,9 @@ import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.LocalBucke
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.RegisteredIndexDelta;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.StagedBucketDelta;
 import org.apache.fluss.lake.deletionvectors.index.TestingRegisteredIndexDeltas;
+import org.apache.fluss.lake.writer.DuplicatePrimaryKeyException;
 import org.apache.fluss.lake.writer.LakeWriter;
+import org.apache.fluss.lake.writer.WriterMemoryPool;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
@@ -58,11 +60,16 @@ import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.deletionvectors.DeletionVector;
+import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.SeekableInputStream;
+import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataIncrement;
+import org.apache.paimon.table.AppendOnlyFileStoreTable;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.utils.CloseableIterator;
+import org.apache.paimon.utils.FileStorePathFactory;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -70,10 +77,14 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.stream.Collectors;
 import java.util.stream.LongStream;
 
 import static org.apache.fluss.lake.committer.LakeCommitter.FLUSS_LAKE_SNAP_BUCKET_OFFSET_PROPERTY;
@@ -92,11 +103,13 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class PaimonDeletionVectorWriterTest {
     private final TablePath path = TablePath.of("db", "dv");
     private final TableBucket bucket = new TableBucket(1L, 1);
+    private final WriterMemoryPool writerMemory = new WriterMemoryPool(512);
 
     @TempDir private File tempDir;
     private FsPath indexDir;
     private TableInfo info;
     private PaimonLakeTieringFactory factory;
+    private PaimonCatalogProvider catalogProvider;
     private Catalog catalog;
     private FileStoreTable table;
 
@@ -119,9 +132,11 @@ class PaimonDeletionVectorWriterTest {
                         .property(ConfigOptions.TABLE_DATALAKE_FORMAT, DataLakeFormat.PAIMON)
                         .property(ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED, true)
                         .customProperty("paimon.target-file-row-num", "2")
+                        .customProperty("paimon.compaction.min.file-num", "2")
                         .build();
         info = TableInfo.of(path, 1L, 1, descriptor, tempDir.toString(), 0, 0);
-        catalog = new PaimonCatalogProvider(config).get();
+        catalogProvider = new PaimonCatalogProvider(config);
+        catalog = catalogProvider.get();
         catalog.createDatabase(path.getDatabaseName(), true);
         catalog.createTable(toPaimon(path), toPaimonSchema(descriptor), false);
         table = (FileStoreTable) catalog.getTable(toPaimon(path));
@@ -130,6 +145,7 @@ class PaimonDeletionVectorWriterTest {
     @AfterEach
     void tearDown() throws Exception {
         catalog.close();
+        assertThat(writerMemory.used()).isZero();
     }
 
     @Test
@@ -152,6 +168,11 @@ class PaimonDeletionVectorWriterTest {
                 .containsEntry(0L, files.get(0).fileName())
                 .containsEntry(1L, files.get(1).fileName());
 
+        assertPublishedPositions(staged, new FilePos(0, 1), new FilePos(0, 0), new FilePos(1, 0));
+    }
+
+    private void assertPublishedPositions(StagedBucketDelta staged, FilePos... expected)
+            throws Exception {
         FlussPositionIndexStore store = new FlussPositionIndexStore(indexDir);
         TestingRegisteredIndexDeltas history = new TestingRegisteredIndexDeltas(store);
         RegisteredIndexDelta delta = history.append(history.writeDelta(staged));
@@ -167,9 +188,9 @@ class PaimonDeletionVectorWriterTest {
                 ReadOptions reads = new ReadOptions()) {
             reader.open(local.getLocalSsts().get(0));
             try (SstFileReaderIterator it = reader.newIterator(reads)) {
-                assertPosition(it, encoder, 1, new FilePos(0, 1));
-                assertPosition(it, encoder, 2, new FilePos(0, 0));
-                assertPosition(it, encoder, 3, new FilePos(1, 0));
+                for (int i = 0; i < expected.length; i++) {
+                    assertPosition(it, encoder, i + 1, expected[i]);
+                }
             }
         }
     }
@@ -202,12 +223,187 @@ class PaimonDeletionVectorWriterTest {
         // Delete the remaining row of the first file without losing either prior deletion.
         long nextSnapshot = commit(next, 5);
         commit(delete(nextSnapshot, first, 0, 1, 5), 6);
-        try (CloseableIterator<InternalRow> rows =
-                table.newRead()
-                        .createReader(table.newReadBuilder().newScan().plan())
-                        .toCloseableIterator()) {
-            assertThat(rows.hasNext()).isFalse();
+        assertRows();
+    }
+
+    @Test
+    void testRewriteReadsOnlyLiveInputs() throws Exception {
+        PaimonWriteResult initial = insertThreeRows();
+        long base = commit(initial, 3);
+        String first = increment(initial).newFiles().get(0).fileName();
+        String second = increment(initial).newFiles().get(1).fileName();
+        info.getProperties().set(ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION, true);
+
+        TrackingFileIO io = new TrackingFileIO();
+        PaimonWriteResult result;
+        try (LakeWriter<PaimonWriteResult> writer = newWriter(base, io)) {
+            writer.writePositionDeletes(first, LongStream.of(0).iterator());
+            writer.writePositionDeletes(second, LongStream.of(0).iterator());
+            writer.write(record(3, UPDATE_AFTER, 1));
+            writer.write(record(4, DELETE, 3));
+            result = roundTrip(writer.complete(), base, 5).writeResult();
         }
+        assertThat(io.dataManifestReads).isNotEmpty();
+        assertThat(io.parquetReads).containsExactly(first);
+        assertThat(io.parquetReadThreads).hasSize(1).doesNotContain(Thread.currentThread());
+        assertThat(result.stagedBucket().getRemovedFiles())
+                .containsExactlyInAnyOrder(first, second);
+        assertThat(increment(result).deletedFiles())
+                .extracting(DataFileMeta::fileName)
+                .containsExactlyInAnyOrder(first, second);
+        assertThat(increment(result).newFiles())
+                .extracting(DataFileMeta::rowCount)
+                .containsExactly(1L, 1L);
+        assertThat(commit(result, 5)).isEqualTo(base + 1);
+        assertRows("1=3", "2=1");
+    }
+
+    @Test
+    void testRemoveFullyDeletedFilesAndKeepOtherVectors() throws Exception {
+        PaimonWriteResult initial = insertThreeRows();
+        String first = increment(initial).newFiles().get(0).fileName();
+        String second = increment(initial).newFiles().get(1).fileName();
+        long base = commit(initial, 3);
+        String third;
+        try (LakeWriter<PaimonWriteResult> writer = newWriter(base)) {
+            writer.write(record(3, INSERT, 4));
+            writer.write(record(4, INSERT, 5));
+            PaimonWriteResult added = writer.complete();
+            third = increment(added).newFiles().get(0).fileName();
+            base = commit(added, 5);
+        }
+        base = commit(delete(base, third, 0, 4, 5), 6);
+
+        // Native auto-compaction picks the oldest two files. The third file keeps its DV.
+        info.getProperties().set(ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION, true);
+        PaimonWriteResult result;
+        try (LakeWriter<PaimonWriteResult> writer = newWriter(base)) {
+            writer.writePositionDeletes(first, LongStream.of(0, 1).iterator());
+            writer.writePositionDeletes(second, LongStream.of(0).iterator());
+            writer.write(record(6, DELETE, 1));
+            writer.write(record(7, DELETE, 2));
+            writer.write(record(8, DELETE, 3));
+            result = roundTrip(writer.complete(), base, 9).writeResult();
+        }
+        assertThat(result.stagedBucket().getRemovedFiles())
+                .containsExactlyInAnyOrder(first, second);
+        assertThat(increment(result).newFiles()).isEmpty();
+        commit(result, 9);
+        assertRows("5=4");
+    }
+
+    @Test
+    void testCompactSmallFilesWithoutNewDeletes() throws Exception {
+        info.getProperties().set(ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION, true);
+        long base = EMPTY_LAKE;
+        for (int id = 1; id <= 3; id++) {
+            try (LakeWriter<PaimonWriteResult> writer = newWriter(base)) {
+                writer.write(record(id - 1, INSERT, id));
+                PaimonWriteResult result = writer.complete();
+                // One old file and the new append already reach the two-file threshold.
+                assertThat(result.stagedBucket().getRemovedFiles()).hasSize(id == 1 ? 0 : 1);
+                assertThat(increment(result).newFiles())
+                        .extracting(DataFileMeta::rowCount)
+                        .containsExactly((long) id);
+                base = commit(result, id);
+            }
+        }
+        assertRows("1=0", "2=1", "3=2");
+    }
+
+    @Test
+    void testCompactNewFilesOnFirstFlush() throws Exception {
+        info.getProperties().set(ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION, true);
+        try (LakeWriter<PaimonWriteResult> writer = newWriter(EMPTY_LAKE)) {
+            writer.write(record(0, DELETE, 1));
+            // Seven index entries exceed the 512-byte budget before file selection.
+            for (int id = 1; id <= 6; id++) {
+                writer.write(record(id, INSERT, id));
+            }
+            // Paimon picks the first two new files. Only the third and the rewrite are published.
+            PaimonWriteResult result = writer.complete();
+            assertThat(increment(result).newFiles())
+                    .extracting(DataFileMeta::rowCount)
+                    .containsExactly(2L, 4L);
+            assertThat(increment(result).deletedFiles()).isEmpty();
+            assertThat(result.stagedBucket().getRemovedFiles()).isEmpty();
+            assertThat(result.stagedBucket().getFiles().values())
+                    .containsExactlyInAnyOrderElementsOf(
+                            increment(result).newFiles().stream()
+                                    .map(DataFileMeta::fileName)
+                                    .collect(Collectors.toList()));
+            // Publishing assigns ID 0 to the untouched file and ID 1 to the rewrite.
+            assertPublishedPositions(
+                    result.stagedBucket(),
+                    new FilePos(1, 0),
+                    new FilePos(1, 1),
+                    new FilePos(1, 2),
+                    new FilePos(1, 3),
+                    new FilePos(0, 0),
+                    new FilePos(0, 1));
+            commit(result, 7);
+        }
+        assertRows("1=1", "2=2", "3=3", "4=4", "5=5", "6=6");
+    }
+
+    @Test
+    void testRewriteDoesNotHideUnmaskedInsertBeforeDelete() throws Exception {
+        info.getProperties().set(ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION, true);
+        try (LakeWriter<PaimonWriteResult> writer = newWriter(EMPTY_LAKE)) {
+            // Both append files will be rewritten. The log DV should have masked key 1.
+            writer.write(record(0, INSERT, 1));
+            writer.write(record(1, INSERT, 2));
+            writer.write(record(2, INSERT, 3));
+            writer.write(record(3, DELETE, 1));
+            assertThatThrownBy(writer::complete).isInstanceOf(DuplicatePrimaryKeyException.class);
+        }
+        assertThat(table.latestSnapshot()).isEmpty();
+    }
+
+    @Test
+    void testDuplicateKeyInRewrittenAppends() throws Exception {
+        info.getProperties().set(ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION, true);
+        try (LakeWriter<PaimonWriteResult> writer = newWriter(EMPTY_LAKE)) {
+            writer.write(record(0, INSERT, 1));
+            writer.write(record(1, INSERT, 2));
+            writer.write(record(2, UPDATE_AFTER, 1));
+            assertThatThrownBy(writer::complete)
+                    .isInstanceOf(DuplicatePrimaryKeyException.class)
+                    .hasMessageContaining("offsets 0 and 2");
+        }
+        assertThat(table.latestSnapshot()).isEmpty();
+    }
+
+    @Test
+    void testCloseBeforeFlush() throws Exception {
+        PaimonWriteResult initial = insertThreeRows();
+        long base = commit(initial, 3);
+        info.getProperties().set(ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION, true);
+        try (LakeWriter<PaimonWriteResult> writer = newWriter(base)) {
+            writer.writePositionDeletes(
+                    increment(initial).newFiles().get(0).fileName(), LongStream.of(0).iterator());
+            writer.write(record(3, UPDATE_AFTER, 1));
+            // Abort before flushing the append or starting compaction.
+        }
+        assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(base);
+        assertRows("1=0", "2=1", "3=2");
+    }
+
+    @Test
+    void testRejectUnmaskedKeyDuringRewrite() throws Exception {
+        PaimonWriteResult initial = insertThreeRows();
+        long base = commit(initial, 3);
+        info.getProperties().set(ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION, true);
+        try (LakeWriter<PaimonWriteResult> writer = newWriter(base)) {
+            String file = increment(initial).newFiles().get(0).fileName();
+            writer.writePositionDeletes(file, LongStream.of(0).iterator());
+            writer.write(record(3, DELETE, 1));
+            // The old version of key 2 is missing from the supplied DV.
+            writer.write(record(4, UPDATE_AFTER, 2));
+            assertThatThrownBy(writer::complete).isInstanceOf(DuplicatePrimaryKeyException.class);
+        }
+        assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(base);
+        assertRows("1=0", "2=1", "3=2");
     }
 
     @Test
@@ -258,20 +454,70 @@ class PaimonDeletionVectorWriterTest {
     }
 
     @Test
-    void testInvalidPositionDeletes() throws Exception {
+    void testDeletesWithoutCompactionSkipDataManifests() throws Exception {
+        PaimonWriteResult initial = insertThreeRows();
+        List<DataFileMeta> files = increment(initial).newFiles();
+        long base = commit(initial, 3);
+        base = commit(delete(base, files.get(1).fileName(), 0, 3, 3), 4);
+
+        TrackingFileIO io = new TrackingFileIO();
+        PaimonWriteResult result;
+        try (LakeWriter<PaimonWriteResult> writer = newWriter(base, io)) {
+            writer.writePositionDeletes(files.get(0).fileName(), LongStream.of(0).iterator());
+            writer.write(record(4, DELETE, 1));
+            result = writer.complete();
+        }
+        assertThat(io.dataManifestReads).isEmpty();
+        assertThat(io.parquetReads).isEmpty();
+        commit(result, 5);
+        assertRows("2=1");
+    }
+
+    @Test
+    void testRejectNegativePositionWithoutCompaction() throws Exception {
         PaimonWriteResult initial = insertThreeRows();
         long base = commit(initial, 3);
         try (LakeWriter<PaimonWriteResult> writer = newWriter(base)) {
+            String file = increment(initial).newFiles().get(0).fileName();
+            assertThatThrownBy(
+                            () -> writer.writePositionDeletes(file, LongStream.of(-1).iterator()))
+                    .isInstanceOf(IOException.class)
+                    .hasMessageContaining("Negative row position");
+        }
+    }
+
+    @Test
+    void testInvalidPositionDeletesDuringCompaction() throws Exception {
+        PaimonWriteResult initial = insertThreeRows();
+        long base = commit(initial, 3);
+        info.getProperties().set(ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION, true);
+        try (LakeWriter<PaimonWriteResult> writer = newWriter(base)) {
             writer.writePositionDeletes("missing.parquet", LongStream.of(0).iterator());
+            writer.write(record(3, DELETE, 1));
             assertThatThrownBy(writer::complete).isInstanceOf(TableNoLongerTierableException.class);
         }
         try (LakeWriter<PaimonWriteResult> writer = newWriter(base)) {
             String file = increment(initial).newFiles().get(0).fileName();
             writer.writePositionDeletes(file, LongStream.of(2, 0).iterator());
+            writer.write(record(3, DELETE, 1));
             assertThatThrownBy(writer::complete)
                     .isInstanceOf(IOException.class)
                     .hasMessageContaining("Invalid row position 2");
         }
+    }
+
+    private void assertRows(String... expected) throws Exception {
+        List<String> actual = new ArrayList<>();
+        try (CloseableIterator<InternalRow> rows =
+                table.newRead()
+                        .createReader(table.newReadBuilder().newScan().plan())
+                        .toCloseableIterator()) {
+            while (rows.hasNext()) {
+                InternalRow row = rows.next();
+                actual.add(row.getInt(0) + "=" + row.getInt(1));
+            }
+        }
+        assertThat(actual).containsExactlyInAnyOrder(expected);
     }
 
     private PaimonWriteResult insertThreeRows() throws IOException {
@@ -330,19 +576,31 @@ class PaimonDeletionVectorWriterTest {
     }
 
     private LakeWriter<PaimonWriteResult> newWriter(long base) throws IOException {
-        return factory.createLakeWriter(
-                new TieringWriterInitContext(
-                        path,
-                        bucket,
-                        null,
-                        info,
-                        0,
-                        0,
-                        null,
-                        new String[] {tempDir.toString()},
-                        base,
-                        indexDir,
-                        null));
+        return factory.createLakeWriter(writerContext(base));
+    }
+
+    // Track only writer I/O. Native reads for verification use the original table.
+    private LakeWriter<PaimonWriteResult> newWriter(long base, TrackingFileIO io)
+            throws IOException {
+        FileStoreTable tracked =
+                new AppendOnlyFileStoreTable(
+                        io, table.location(), table.schema(), table.catalogEnvironment());
+        return new PaimonDeletionVectorWriter(catalogProvider.get(), tracked, writerContext(base));
+    }
+
+    private TieringWriterInitContext writerContext(long base) {
+        return new TieringWriterInitContext(
+                path,
+                bucket,
+                null,
+                info,
+                0,
+                0,
+                null,
+                new String[] {tempDir.toString()},
+                base,
+                indexDir,
+                writerMemory);
     }
 
     private DataIncrement increment(PaimonWriteResult result) {
@@ -362,5 +620,23 @@ class PaimonDeletionVectorWriterTest {
 
     private static GenericRecord record(long offset, ChangeType change, int id) {
         return new GenericRecord(offset, 0, change, GenericRow.of(id, (int) offset));
+    }
+
+    private static final class TrackingFileIO extends LocalFileIO {
+        private static final long serialVersionUID = 1L;
+        private final Set<String> parquetReads = ConcurrentHashMap.newKeySet();
+        private final Set<Thread> parquetReadThreads = ConcurrentHashMap.newKeySet();
+        private final Set<String> dataManifestReads = ConcurrentHashMap.newKeySet();
+
+        @Override
+        public SeekableInputStream newInputStream(Path path) throws IOException {
+            if (path.getName().endsWith(".parquet")) {
+                parquetReads.add(path.getName());
+                parquetReadThreads.add(Thread.currentThread());
+            } else if (path.getName().startsWith(FileStorePathFactory.MANIFEST_PREFIX)) {
+                dataManifestReads.add(path.getName());
+            }
+            return super.newInputStream(path);
+        }
     }
 }

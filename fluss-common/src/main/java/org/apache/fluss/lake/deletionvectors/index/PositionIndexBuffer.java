@@ -41,6 +41,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.Iterator;
@@ -52,6 +53,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 /** External sort of one bucket's index entries. Data rows never enter this buffer. */
 @Internal
 public final class PositionIndexBuffer implements WriterMemoryPool.MemoryOwner, Closeable {
+    /** Sorts a replacement position after the original append and all other log changes. */
+    public static final long REWRITTEN_APPEND_OFFSET = Long.MAX_VALUE;
+
     private static final long DEFAULT_BUFFER_BYTES = 128L << 20;
     private static final int MERGE_FAN_IN = 32;
     // Entry, array header, alignment, list references and sort scratch space.
@@ -65,6 +69,7 @@ public final class PositionIndexBuffer implements WriterMemoryPool.MemoryOwner, 
     // Share only the ID allocator so a failed rewrite can discard its files and positions together.
     private final AtomicInteger nextFileId;
     private final Map<Integer, String> fileNames = new HashMap<>();
+    private final BitSet rewrittenFiles = new BitSet(0);
     private int currentFileId;
     private List<Entry> entries = new ArrayList<>();
     private Path spillDir;
@@ -156,6 +161,15 @@ public final class PositionIndexBuffer implements WriterMemoryPool.MemoryOwner, 
         }
     }
 
+    /**
+     * Discards a newly written file whose rows have been written again in the same split. Filter
+     * its positions during the final merge so this also covers spilled entries.
+     */
+    public void markFileRewritten(int fileId) {
+        rewrittenFiles.set(fileId);
+        fileNames.remove(fileId);
+    }
+
     /** Emits the sorted entries and their file names. */
     public void writeTo(StagedBucketWriter writer) throws IOException {
         fileNames.forEach(writer::addFile);
@@ -174,6 +188,7 @@ public final class PositionIndexBuffer implements WriterMemoryPool.MemoryOwner, 
     /** Takes the other buffer's entries and sorted runs for a single duplicate key check. */
     public void mergeFrom(PositionIndexBuffer other) throws IOException {
         fileNames.putAll(other.fileNames);
+        rewrittenFiles.or(other.rewrittenFiles);
         entries.addAll(other.entries);
         other.entries.clear();
         if (other.nextRunId > 0) {
@@ -204,14 +219,16 @@ public final class PositionIndexBuffer implements WriterMemoryPool.MemoryOwner, 
         return () -> iterator.hasNext() ? iterator.next() : null;
     }
 
-    /** A live row is already in a data file, so only deletes may precede a key's last entry. */
-    private static void writeIndex(EntryReader reader, StagedBucketWriter writer)
-            throws IOException {
+    /** Only deletes and positions superseded by a rewrite may precede a key's last entry. */
+    private void writeIndex(EntryReader reader, StagedBucketWriter writer) throws IOException {
         Entry current = reader.next();
         while (current != null) {
             Entry next = reader.next();
             if (next != null && Arrays.equals(current.key, next.key)) {
-                if (!current.isDelete()) {
+                // A second log change must still fail, even if the file was later rewritten.
+                if (!current.isDelete()
+                        && (next.offset != REWRITTEN_APPEND_OFFSET
+                                || !rewrittenFiles.get(current.fileId))) {
                     throw new DuplicatePrimaryKeyException(
                             "Duplicate live key at offsets "
                                     + current.offset
@@ -221,6 +238,10 @@ public final class PositionIndexBuffer implements WriterMemoryPool.MemoryOwner, 
             } else if (current.isDelete()) {
                 writer.delete(current.key);
             } else {
+                if (rewrittenFiles.get(current.fileId)) {
+                    throw new IOException(
+                            "Missing replacement position for rewritten file " + current.fileId);
+                }
                 writer.put(current.key, current.filePos());
             }
             current = next;

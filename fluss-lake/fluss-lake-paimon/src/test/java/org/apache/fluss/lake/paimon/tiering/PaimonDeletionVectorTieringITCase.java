@@ -28,6 +28,7 @@ import org.apache.fluss.lake.deletionvectors.index.FlussPositionIndexStore;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.LocalBucketDelta;
 import org.apache.fluss.lake.paimon.testutils.FlinkPaimonTieringTestBase;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.rocksdb.RocksIteratorWrapper;
@@ -45,7 +46,11 @@ import io.github.fluss_contrib.rocksdb.RocksDB;
 import org.apache.flink.core.execution.JobClient;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
+import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.deletionvectors.DeletionVector;
+import org.apache.paimon.index.IndexFileHandler;
+import org.apache.paimon.manifest.SimpleFileEntry;
 import org.apache.paimon.reader.FileRecordIterator;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.table.FileStoreTable;
@@ -75,6 +80,7 @@ import static org.apache.fluss.lake.committer.LakeCommitter.FLUSS_LAKE_SNAP_POSI
 import static org.apache.fluss.lake.paimon.utils.PaimonConversions.toPaimon;
 import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
+import static org.apache.paimon.deletionvectors.DeletionVectorsIndexFile.DELETION_VECTORS_INDEX;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** End-to-end checks for Fluss primary keys tiered to bucketed Paimon append tables. */
@@ -118,11 +124,60 @@ class PaimonDeletionVectorTieringITCase extends FlinkPaimonTieringTestBase {
 
     @Test
     void testUpdatesAndDeletesAcrossSnapshots() throws Exception {
-        createDvTable(1, Collections.emptyMap());
+        Map<Integer, Tuple2<String, Long>> initial = tierFourSnapshots();
+        checkOriginalSnapshot(initial);
+    }
+
+    @Test
+    void testCompactionRelocatesKeysBeforeTheNextUpdate() throws Exception {
+        Map<Integer, Tuple2<String, Long>> initial = tierFourSnapshots();
+        // Only including the freshly flushed file reaches the four-file threshold on S5.
+        admin.alterTable(
+                        path,
+                        Collections.singletonList(
+                                TableChange.set(
+                                        ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION.key(),
+                                        "true")),
+                        false)
+                .get();
+        try (Table table = conn.getTable(path)) {
+            UpsertWriter writer = table.newUpsert().createWriter();
+            assertThat(table.getTableInfo().getTableConfig().isDataLakeAutoCompaction()).isTrue();
+            long beforeCompaction = lake.snapshotManager().latestSnapshotId();
+            assertThat(lake.store().newScan().readSimpleEntries()).hasSize(3);
+            writer.upsert(row(4, "d2"));
+            writer.flush();
+            Map<Integer, Tuple2<String, Long>> compacted = checkSnapshot("3=c1", "4=d2");
+            Snapshot replacement = lake.snapshotManager().latestSnapshot();
+            assertThat(replacement.id()).isEqualTo(beforeCompaction + 1);
+            assertThat(replacement.commitKind()).isEqualTo(Snapshot.CommitKind.OVERWRITE);
+            Tuple2<String, Long> moved = compacted.get(3);
+            assertThat(moved.f0).isNotEqualTo(initial.get(3).f0);
+            assertThat(compacted.get(4).f0).isEqualTo(moved.f0);
+            assertThat(lake.store().newScan().withSnapshot(replacement).readSimpleEntries())
+                    .extracting(SimpleFileEntry::fileName)
+                    .containsExactly(moved.f0);
+            assertThat(deletionVectors(replacement)).isEmpty();
+
+            writer.upsert(row(3, "c2"));
+            writer.flush();
+            Map<Integer, Tuple2<String, Long>> next = checkSnapshot("3=c2", "4=d2");
+            assertThat(next.get(4)).isEqualTo(compacted.get(4));
+            Map<String, DeletionVector> vectors =
+                    deletionVectors(lake.snapshotManager().latestSnapshot());
+            assertThat(vectors).containsOnlyKeys(moved.f0);
+            assertThat(vectors.get(moved.f0).getCardinality()).isOne();
+            assertThat(vectors.get(moved.f0).isDeleted(moved.f1)).isTrue();
+        }
+
+        checkOriginalSnapshot(initial);
+    }
+
+    private Map<Integer, Tuple2<String, Long>> tierFourSnapshots() throws Exception {
+        createDvTable(1, Collections.singletonMap("paimon.compaction.min.file-num", "4"));
         writeRows(path, Arrays.asList(row(1, "a1"), row(2, "b1"), row(3, "c1")), false);
         job = buildTieringJob(execEnv);
         Map<Integer, Tuple2<String, Long>> initial = checkSnapshot("1=a1", "2=b1", "3=c1");
-        long first = lake.snapshotManager().latestSnapshotId();
 
         try (Table table = conn.getTable(path)) {
             UpsertWriter writer = table.newUpsert().createWriter();
@@ -140,16 +195,21 @@ class PaimonDeletionVectorTieringITCase extends FlinkPaimonTieringTestBase {
 
             writer.delete(row(1, "a3"));
             writer.flush();
-            Map<Integer, Tuple2<String, Long>> last = checkSnapshot("3=c1", "4=d1");
-            assertThat(last).containsEntry(3, third.get(3)).containsEntry(4, third.get(4));
+            Map<Integer, Tuple2<String, Long>> fourth = checkSnapshot("3=c1", "4=d1");
+            assertThat(fourth).containsEntry(3, third.get(3)).containsEntry(4, third.get(4));
             assertThat(lake.store().newScan().withKind(ScanMode.DELTA).readSimpleEntries())
                     .isEmpty();
         }
+        return initial;
+    }
 
+    private void checkOriginalSnapshot(Map<Integer, Tuple2<String, Long>> initial)
+            throws Exception {
         FileStoreTable original =
                 lake.copy(
                         Collections.singletonMap(
-                                CoreOptions.SCAN_SNAPSHOT_ID.key(), Long.toString(first)));
+                                CoreOptions.SCAN_SNAPSHOT_ID.key(),
+                                Long.toString(Snapshot.FIRST_SNAPSHOT_ID)));
         assertThat(readRows(original, "1=a1", "2=b1", "3=c1")).isEqualTo(initial);
     }
 
@@ -188,6 +248,14 @@ class PaimonDeletionVectorTieringITCase extends FlinkPaimonTieringTestBase {
                     .extracting(id -> positions.get(id).f1)
                     .containsExactlyInAnyOrder(0L, 1L, 0L);
         }
+    }
+
+    private Map<String, DeletionVector> deletionVectors(Snapshot snapshot) {
+        IndexFileHandler handler = lake.store().newIndexFileHandler();
+        return handler.readAllDeletionVectors(
+                BinaryRow.EMPTY_ROW,
+                0,
+                handler.scan(snapshot, DELETION_VECTORS_INDEX, BinaryRow.EMPTY_ROW, 0));
     }
 
     private List<Integer> threeKeysInBucket(int bucket) {
@@ -337,12 +405,21 @@ class PaimonDeletionVectorTieringITCase extends FlinkPaimonTieringTestBase {
             for (LakeSnapshotMetadata snapshot : history) {
                 try (LocalBucketDelta delta =
                         store.downloadBucket(snapshot.toRegisteredIndexDelta(), bucket, tempDir)) {
+                    files.values().removeAll(delta.getRemovedFiles());
                     files.putAll(delta.getAddedFiles());
                     if (!delta.getLocalSsts().isEmpty()) {
                         db.ingestExternalFile(delta.getLocalSsts(), ingest);
                     }
                 }
             }
+            assertThat(
+                            lake.store()
+                                    .newScan()
+                                    .withSnapshot(history.get(history.size() - 1).getSnapshotId())
+                                    .withBucket(bucket.getBucket())
+                                    .readSimpleEntries())
+                    .extracting(SimpleFileEntry::fileName)
+                    .containsExactlyInAnyOrderElementsOf(files.values());
             try (RocksIteratorWrapper iterator = new RocksIteratorWrapper(db.newIterator())) {
                 for (iterator.seekToFirst(); iterator.isValid(); iterator.next()) {
                     FilePos pos = FilePos.decode(iterator.value());
