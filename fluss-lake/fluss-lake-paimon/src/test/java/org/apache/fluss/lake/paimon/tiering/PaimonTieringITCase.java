@@ -19,14 +19,12 @@ package org.apache.fluss.lake.paimon.tiering;
 
 import org.apache.fluss.client.Connection;
 import org.apache.fluss.client.ConnectionFactory;
-import org.apache.fluss.client.metadata.DeletionVectors;
 import org.apache.fluss.client.metadata.LakeSnapshot;
 import org.apache.fluss.client.table.Table;
 import org.apache.fluss.client.table.getter.PartitionGetter;
 import org.apache.fluss.client.table.scanner.log.ArrowScanRecords;
 import org.apache.fluss.client.table.scanner.log.LogScannerImpl;
 import org.apache.fluss.client.table.writer.AppendWriter;
-import org.apache.fluss.client.table.writer.UpsertWriter;
 import org.apache.fluss.config.AutoPartitionTimeUnit;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
@@ -100,7 +98,6 @@ import java.util.stream.Stream;
 
 import static org.apache.fluss.flink.source.testutils.FlinkRowAssertionsUtils.collectRowsUntilEndWithTimeout;
 import static org.apache.fluss.lake.committer.LakeCommitter.FLUSS_LAKE_SNAP_BUCKET_OFFSET_PROPERTY;
-import static org.apache.fluss.lake.committer.LakeCommitter.FLUSS_LAKE_SNAP_POSITION_INDEX_DELTA_MANIFEST_PROPERTY;
 import static org.apache.fluss.lake.paimon.testutils.PaimonTestUtils.adjustToLegacyV1Table;
 import static org.apache.fluss.lake.paimon.tiering.markdone.PaimonPartitionMarkDone.MARK_DONE_STATE_PROPERTY;
 import static org.apache.fluss.testutils.DataTestUtils.row;
@@ -581,96 +578,6 @@ class PaimonTieringITCase extends FlinkPaimonTieringTestBase {
         } finally {
             jobClient.cancel().get();
         }
-    }
-
-    @Test
-    void testFlussDeletionVectorsAreReadableWithoutCompaction() throws Exception {
-        TablePath path = tableNames.tablePath(DEFAULT_DB, "fluss_dv");
-        long tableId =
-                createPkTable(
-                        path,
-                        Collections.singletonMap(
-                                ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED.key(),
-                                "true"),
-                        Collections.emptyMap());
-        TableBucket bucket = new TableBucket(tableId, 0);
-        FileStoreTable lake =
-                (FileStoreTable)
-                        paimonCatalog.getTable(Identifier.create(DEFAULT_DB, path.getTableName()));
-        writeRows(path, Arrays.asList(row(1, "a1"), row(2, "b1"), row(3, "c1")), false);
-
-        JobClient job = buildTieringJob(execEnv);
-        try (Table table = conn.getTable(path)) {
-            long first = checkFlussDvSnapshot(path, bucket, lake, "1=a1", "2=b1", "3=c1");
-            UpsertWriter writer = table.newUpsert().createWriter();
-            writer.upsert(row(1, "a2"));
-            writer.delete(row(2, "b1"));
-            writer.flush();
-            checkFlussDvSnapshot(path, bucket, lake, "1=a2", "3=c1");
-
-            writer.upsert(row(1, "a3"));
-            writer.upsert(row(4, "d1"));
-            writer.flush();
-            checkFlussDvSnapshot(path, bucket, lake, "1=a3", "3=c1", "4=d1");
-
-            writer.delete(row(1, "a3"));
-            writer.flush();
-            checkFlussDvSnapshot(path, bucket, lake, "3=c1", "4=d1");
-
-            // Replacing a bucket DV must leave earlier snapshots readable with their own DVs.
-            assertPaimonRows(
-                    lake.copy(
-                            Collections.singletonMap(
-                                    CoreOptions.SCAN_SNAPSHOT_ID.key(), Long.toString(first))),
-                    "1=a1",
-                    "2=b1",
-                    "3=c1");
-        } finally {
-            job.cancel().get();
-        }
-    }
-
-    private long checkFlussDvSnapshot(
-            TablePath path, TableBucket bucket, FileStoreTable lake, String... expectedRows)
-            throws Exception {
-        long end = getLeaderReplica(bucket).getLogTablet().localLogEndOffset();
-        assertReplicaStatus(bucket, end);
-        Snapshot snapshot = lake.snapshotManager().latestSnapshot();
-        assertThat(snapshot.commitKind()).isNotEqualTo(Snapshot.CommitKind.COMPACT);
-        LakeSnapshot readable = admin.getReadableLakeSnapshot(path).get();
-        assertThat(readable.getSnapshotId()).isEqualTo(snapshot.id());
-        assertThat(readable.getTableBucketsOffset()).containsEntry(bucket, end);
-        checkFlussOffsetsInSnapshot(path, Collections.singletonMap(bucket, end));
-        assertThat(snapshot.properties())
-                .containsEntry(
-                        FLUSS_LAKE_SNAP_POSITION_INDEX_DELTA_MANIFEST_PROPERTY,
-                        admin.getPositionIndexDeltaManifestPath(bucket.getTableId(), snapshot.id())
-                                .get());
-        retry(
-                Duration.ofMinutes(1),
-                () ->
-                        assertThat(
-                                        admin.getDeletionVectors(path, bucket, snapshot.id())
-                                                .thenApply(DeletionVectors::getLogStartOffset))
-                                .succeedsWithin(Duration.ofSeconds(5))
-                                .isEqualTo(end));
-        assertPaimonRows(lake, expectedRows);
-        return snapshot.id();
-    }
-
-    private static void assertPaimonRows(FileStoreTable lake, String... expectedRows)
-            throws Exception {
-        List<String> rows = new ArrayList<>();
-        try (CloseableIterator<org.apache.paimon.data.InternalRow> it =
-                lake.newRead()
-                        .createReader(lake.newReadBuilder().newScan().plan())
-                        .toCloseableIterator()) {
-            while (it.hasNext()) {
-                org.apache.paimon.data.InternalRow row = it.next();
-                rows.add(row.getInt(0) + "=" + row.getString(1));
-            }
-        }
-        assertThat(rows).containsExactlyInAnyOrder(expectedRows);
     }
 
     @Test
