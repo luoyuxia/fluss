@@ -22,6 +22,8 @@ import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.UnsupportedVersionException;
 import org.apache.fluss.lake.committer.CommittedLakeSnapshot;
 import org.apache.fluss.lake.committer.CommitterInitContext;
+import org.apache.fluss.lake.committer.LakeBaseChangedException;
+import org.apache.fluss.lake.committer.LakeCommitRejectedException;
 import org.apache.fluss.lake.committer.LakeCommitResult;
 import org.apache.fluss.lake.committer.LakeCommitter;
 import org.apache.fluss.lake.committer.PartitionMarkDoneCommitter;
@@ -57,9 +59,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
+import static org.apache.fluss.lake.deletionvectors.index.LakeIndexRegistration.EMPTY_LAKE;
 import static org.apache.fluss.lake.paimon.tiering.PaimonLakeTieringFactory.FLUSS_LAKE_TIERING_COMMIT_USER;
 import static org.apache.fluss.lake.paimon.utils.PaimonConversions.toPaimon;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
+import static org.apache.fluss.utils.StringUtils.isNullOrWhitespaceOnly;
 import static org.apache.paimon.table.sink.BatchWriteBuilder.COMMIT_IDENTIFIER;
 
 /** Implementation of {@link LakeCommitter} for Paimon. */
@@ -76,6 +80,7 @@ public class PaimonLakeCommitter
     private final long tableId;
     private final Configuration flussClientConfig;
     private final TableInfo tableInfo;
+    private final boolean flussDeletionVectors;
     private final boolean markDoneEnabled;
     private TableCommitImpl tableCommit;
 
@@ -86,6 +91,7 @@ public class PaimonLakeCommitter
             throws IOException {
         this.paimonCatalog = paimonCatalogProvider.get();
         this.tableInfo = committerInitContext.tableInfo();
+        this.flussDeletionVectors = tableInfo.getTableConfig().isDeletionVectorsEnabled();
         this.tablePath = committerInitContext.tablePath();
         this.lakeTablePath = tableInfo.getLakeTablePath();
         this.tableId = tableInfo.getTableId();
@@ -120,53 +126,54 @@ public class PaimonLakeCommitter
     @Override
     public LakeCommitResult commit(PaimonCommittable committable, CommitContext context)
             throws IOException {
-        ManifestCommittable manifestCommittable = committable.manifestCommittable();
-        context.snapshotProperties().forEach(manifestCommittable::addProperty);
-
-        currentCommitSnapshotId.remove();
+        if (flussDeletionVectors) {
+            validateDeletionVectorCommit(context);
+        }
+        ManifestCommittable manifest = committable.manifestCommittable();
+        context.snapshotProperties().forEach(manifest::addProperty);
         try {
-            long committedSnapshotId = commit(manifestCommittable);
-
-            // Collect cumulative table stats from the exact snapshot that was just committed.
+            long snapshotId = commitSnapshot(manifest);
             TieringStats stats = computeTableStats();
-
-            // deletion vector is disabled, committed snapshot is readable
-            if (!fileStoreTable.coreOptions().deletionVectorsEnabled()) {
-                return LakeCommitResult.committedIsReadable(committedSnapshotId, stats);
+            boolean paimonManagesDeletionVectors =
+                    !flussDeletionVectors && fileStoreTable.coreOptions().deletionVectorsEnabled();
+            if (paimonManagesDeletionVectors) {
+                return resolveReadableSnapshot(snapshotId, context, stats);
             } else {
-                // retrieve the readable snapshot during commit
-                try (DvTableReadableSnapshotRetriever retriever =
-                        new DvTableReadableSnapshotRetriever(
-                                tablePath, tableId, fileStoreTable, flussClientConfig)) {
-                    DvTableReadableSnapshotRetriever.ReadableSnapshotResult readableSnapshotResult =
-                            retriever.getReadableSnapshotAndOffsets(
-                                    committedSnapshotId, context.tieredLogEndOffsets());
-                    if (readableSnapshotResult == null) {
-                        return LakeCommitResult.unknownReadableSnapshot(committedSnapshotId, stats);
-                    } else {
-                        Long earliestSnapshotIdToKeep =
-                                readableSnapshotResult.getEarliestSnapshotIdToKeep();
-                        if (earliestSnapshotIdToKeep != null && earliestSnapshotIdToKeep >= 0) {
-                            LOG.info(
-                                    "earliest snapshot ID to keep for table {} is {}. "
-                                            + "Snapshots before this ID can be safely deleted from Fluss.",
-                                    tablePath,
-                                    earliestSnapshotIdToKeep);
-                        }
-                        return LakeCommitResult.withReadableSnapshot(
-                                committedSnapshotId,
-                                readableSnapshotResult.getReadableSnapshotId(),
-                                readableSnapshotResult.getTieredOffsets(),
-                                readableSnapshotResult.getReadableOffsets(),
-                                earliestSnapshotIdToKeep,
-                                stats);
-                    }
-                }
+                return LakeCommitResult.committedIsReadable(snapshotId, stats);
             }
         } catch (Throwable t) {
+            // The snapshot may already be visible. Keep its files for the next round.
             throw new IOException(t);
-        } finally {
-            currentCommitSnapshotId.remove();
+        }
+    }
+
+    // Only Paimon-managed primary key DVs need to wait for level-0 compaction.
+    private LakeCommitResult resolveReadableSnapshot(
+            long snapshotId, CommitContext context, @Nullable TieringStats stats) throws Exception {
+        try (DvTableReadableSnapshotRetriever retriever =
+                new DvTableReadableSnapshotRetriever(
+                        tablePath, tableId, fileStoreTable, flussClientConfig)) {
+            DvTableReadableSnapshotRetriever.ReadableSnapshotResult readable =
+                    retriever.getReadableSnapshotAndOffsets(
+                            snapshotId, context.tieredLogEndOffsets());
+            if (readable == null) {
+                return LakeCommitResult.unknownReadableSnapshot(snapshotId, stats);
+            }
+            Long earliest = readable.getEarliestSnapshotIdToKeep();
+            if (earliest != null && earliest >= 0) {
+                LOG.info(
+                        "earliest snapshot ID to keep for table {} is {}. "
+                                + "Snapshots before this ID can be safely deleted from Fluss.",
+                        tablePath,
+                        earliest);
+            }
+            return LakeCommitResult.withReadableSnapshot(
+                    snapshotId,
+                    readable.getReadableSnapshotId(),
+                    readable.getTieredOffsets(),
+                    readable.getReadableOffsets(),
+                    earliest,
+                    stats);
         }
     }
 
@@ -226,8 +233,34 @@ public class PaimonLakeCommitter
         }
     }
 
+    // The benchmark has a single tiering writer and no concurrent Paimon compaction.
+    private void validateDeletionVectorCommit(CommitContext context)
+            throws LakeCommitRejectedException {
+        if (!hasDeletionVectorProperties(context.snapshotProperties())) {
+            throw new LakeCommitRejectedException(
+                    "Missing bucket offsets or position index delta manifest for " + tablePath,
+                    null);
+        }
+        long base = context.baseSnapshotId();
+        Long latest = fileStoreTable.snapshotManager().latestSnapshotId();
+        if (base != (latest == null ? EMPTY_LAKE : latest)) {
+            throw new LakeBaseChangedException(
+                    String.format(
+                            "Planned %s on Paimon snapshot %s, but the latest snapshot is %s.",
+                            tablePath, base, latest),
+                    null);
+        }
+    }
+
+    private static boolean hasDeletionVectorProperties(@Nullable Map<String, String> properties) {
+        return properties != null
+                && !isNullOrWhitespaceOnly(properties.get(FLUSS_LAKE_SNAP_BUCKET_OFFSET_PROPERTY))
+                && !isNullOrWhitespaceOnly(
+                        properties.get(FLUSS_LAKE_SNAP_POSITION_INDEX_DELTA_MANIFEST_PROPERTY));
+    }
+
     /** Commits a Paimon snapshot and returns its ID recorded by {@link PaimonCommitCallback}. */
-    private long commit(ManifestCommittable manifestCommittable) throws Exception {
+    private long commitSnapshot(ManifestCommittable manifestCommittable) throws Exception {
         // clear any residue left by a previous failed commit on the same thread
         currentCommitSnapshotId.remove();
         try {
@@ -310,12 +343,20 @@ public class PaimonLakeCommitter
     private CommittedLakeSnapshot loadLatestFlussCommit(@Nullable Long knownSnapshotId)
             throws IOException {
         Snapshot latestSnapshot = getCommittedLatestSnapshotOfLake();
-        // we get the latest snapshot committed by fluss,
-        // but the latest snapshot is not greater than knownSnapshotId, no any missing
-        // snapshot, return directly
         if (latestSnapshot == null
                 || (knownSnapshotId != null && latestSnapshot.id() <= knownSnapshotId)) {
             return null;
+        }
+        if (flussDeletionVectors) {
+            // Borrowing offsets from an earlier snapshot would pair them with the wrong index.
+            if (!hasDeletionVectorProperties(latestSnapshot.properties())) {
+                throw new IOException(
+                        "Missing bucket offsets or position index delta manifest for "
+                                + tablePath
+                                + " at snapshot "
+                                + latestSnapshot.id());
+            }
+            return new CommittedLakeSnapshot(latestSnapshot.id(), latestSnapshot.properties());
         }
         Snapshot propertiesSnapshot = findLatestSnapshotWithOffsets(latestSnapshot);
         return new CommittedLakeSnapshot(

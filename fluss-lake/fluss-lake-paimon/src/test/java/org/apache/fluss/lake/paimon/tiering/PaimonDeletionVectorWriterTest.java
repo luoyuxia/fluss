@@ -18,12 +18,19 @@
 package org.apache.fluss.lake.paimon.tiering;
 
 import org.apache.fluss.client.tiering.TableBucketWriteResult;
+import org.apache.fluss.client.tiering.TieringCommitterInitContext;
 import org.apache.fluss.client.tiering.TieringWriterInitContext;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.TableNoLongerTierableException;
 import org.apache.fluss.flink.tiering.source.TableBucketWriteResultSerializer;
 import org.apache.fluss.fs.FsPath;
+import org.apache.fluss.lake.committer.CommittedLakeSnapshot;
+import org.apache.fluss.lake.committer.LakeBaseChangedException;
+import org.apache.fluss.lake.committer.LakeCommitRejectedException;
+import org.apache.fluss.lake.committer.LakeCommitResult;
+import org.apache.fluss.lake.committer.LakeCommitter;
+import org.apache.fluss.lake.committer.LakeCommitter.CommitContext;
 import org.apache.fluss.lake.deletionvectors.FilePos;
 import org.apache.fluss.lake.deletionvectors.index.FlussPositionIndexStore;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.LocalBucketDelta;
@@ -49,12 +56,13 @@ import io.github.fluss_contrib.rocksdb.SstFileReader;
 import io.github.fluss_contrib.rocksdb.SstFileReaderIterator;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.deletionvectors.DeletionVector;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataIncrement;
 import org.apache.paimon.table.FileStoreTable;
-import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.CommitMessageImpl;
+import org.apache.paimon.utils.CloseableIterator;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -62,10 +70,14 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.LongStream;
 
+import static org.apache.fluss.lake.committer.LakeCommitter.FLUSS_LAKE_SNAP_BUCKET_OFFSET_PROPERTY;
+import static org.apache.fluss.lake.committer.LakeCommitter.FLUSS_LAKE_SNAP_POSITION_INDEX_DELTA_MANIFEST_PROPERTY;
 import static org.apache.fluss.lake.deletionvectors.index.LakeIndexRegistration.EMPTY_LAKE;
 import static org.apache.fluss.lake.paimon.utils.PaimonConversions.toPaimon;
 import static org.apache.fluss.lake.paimon.utils.PaimonConversions.toPaimonSchema;
@@ -163,19 +175,19 @@ class PaimonDeletionVectorWriterTest {
     }
 
     @Test
-    void testDeleteOnlyRoundsPreserveOtherFilesDeletes() throws Exception {
+    void testDeleteOnlyRoundsAccumulateDeletes() throws Exception {
         PaimonWriteResult initial = insertThreeRows();
         List<DataFileMeta> files = increment(initial).newFiles();
         String first = files.get(0).fileName();
         String second = files.get(1).fileName();
-        long base = commit(initial);
+        long base = commit(initial, 3);
         PaimonWriteResult deleted = delete(base, first, 1, 2, 3);
         assertThat(increment(deleted).newFiles()).isEmpty();
         assertThat(deleted.stagedBucket().getFiles()).isEmpty();
         assertThat(deleted.stagedBucket().getSsts()).hasSize(1);
         assertThat(deleted.stagedBucket().getBaseSnapshotId()).isEqualTo(base);
 
-        PaimonWriteResult next = delete(commit(deleted), second, 0, 3, 4);
+        PaimonWriteResult next = delete(commit(deleted, 4), second, 0, 3, 4);
         Map<String, DeletionVector> vectors =
                 table.store()
                         .newIndexFileHandler()
@@ -186,12 +198,69 @@ class PaimonDeletionVectorWriterTest {
         assertThat(vectors.get(first).isDeleted(0)).isFalse();
         assertThat(vectors.get(first).isDeleted(1)).isTrue();
         assertThat(vectors.get(second).isDeleted(0)).isTrue();
+
+        // Delete the remaining row of the first file without losing either prior deletion.
+        long nextSnapshot = commit(next, 5);
+        commit(delete(nextSnapshot, first, 0, 1, 5), 6);
+        try (CloseableIterator<InternalRow> rows =
+                table.newRead()
+                        .createReader(table.newReadBuilder().newScan().plan())
+                        .toCloseableIterator()) {
+            assertThat(rows.hasNext()).isFalse();
+        }
+    }
+
+    @Test
+    void testOffsetsOnlyCommitAndRegistration() throws Exception {
+        long base = commit(insertThreeRows(), 3);
+        CommitContext context = commitContext(base, 4);
+        try (LakeCommitter<PaimonWriteResult, PaimonCommittable> committer = newCommitter()) {
+            LakeCommitResult result =
+                    committer.commit(committer.toCommittable(Collections.emptyList()), context);
+            assertThat(result.committedIsReadable()).isTrue();
+            assertThat(result.getCommittedSnapshotId()).isEqualTo(base + 1);
+        }
+
+        // Simulate the lake commit succeeding before Fluss has registered the new offset.
+        try (LakeCommitter<PaimonWriteResult, PaimonCommittable> committer = newCommitter()) {
+            CommittedLakeSnapshot missing = committer.getMissingLakeSnapshot(base);
+            assertThat(missing.getLakeSnapshotId()).isEqualTo(base + 1);
+            assertThat(missing.getSnapshotProperties())
+                    .containsAllEntriesOf(context.snapshotProperties());
+            assertThat(committer.getMissingLakeSnapshot(missing.getLakeSnapshotId())).isNull();
+            assertThatThrownBy(
+                            () ->
+                                    committer.commit(
+                                            committer.toCommittable(Collections.emptyList()),
+                                            context))
+                    .isInstanceOf(LakeBaseChangedException.class);
+            assertThat(table.latestSnapshot().get().id()).isEqualTo(missing.getLakeSnapshotId());
+        }
+    }
+
+    @Test
+    void testRejectIncompleteIndexMetadata() throws Exception {
+        try (LakeCommitter<PaimonWriteResult, PaimonCommittable> committer = newCommitter()) {
+            CommitContext context =
+                    new CommitContext(
+                            Collections.singletonMap(
+                                    FLUSS_LAKE_SNAP_BUCKET_OFFSET_PROPERTY, "3.offsets"),
+                            Collections.singletonMap(bucket, 3L),
+                            EMPTY_LAKE);
+            assertThatThrownBy(
+                            () ->
+                                    committer.commit(
+                                            committer.toCommittable(Collections.emptyList()),
+                                            context))
+                    .isInstanceOf(LakeCommitRejectedException.class);
+            assertThat(table.latestSnapshot()).isEmpty();
+        }
     }
 
     @Test
     void testInvalidPositionDeletes() throws Exception {
         PaimonWriteResult initial = insertThreeRows();
-        long base = commit(initial);
+        long base = commit(initial, 3);
         try (LakeWriter<PaimonWriteResult> writer = newWriter(base)) {
             writer.writePositionDeletes("missing.parquet", LongStream.of(0).iterator());
             assertThatThrownBy(writer::complete).isInstanceOf(TableNoLongerTierableException.class);
@@ -223,11 +292,31 @@ class PaimonDeletionVectorWriterTest {
         }
     }
 
-    private long commit(PaimonWriteResult result) throws Exception {
-        try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
-            commit.commit(result.commitMessages());
+    private LakeCommitter<PaimonWriteResult, PaimonCommittable> newCommitter() throws IOException {
+        return factory.createLakeCommitter(
+                new TieringCommitterInitContext(
+                        path, info, new Configuration(), new Configuration()));
+    }
+
+    private CommitContext commitContext(long base, long offset) {
+        Map<String, String> properties = new HashMap<>();
+        properties.put(FLUSS_LAKE_SNAP_BUCKET_OFFSET_PROPERTY, offset + ".offsets");
+        properties.put(
+                FLUSS_LAKE_SNAP_POSITION_INDEX_DELTA_MANIFEST_PROPERTY, offset + ".manifest");
+        return new CommitContext(properties, Collections.singletonMap(bucket, offset), base);
+    }
+
+    private long commit(PaimonWriteResult result, long offset) throws Exception {
+        try (LakeCommitter<PaimonWriteResult, PaimonCommittable> committer = newCommitter()) {
+            LakeCommitResult committed =
+                    committer.commit(
+                            committer.toCommittable(Collections.singletonList(result)),
+                            commitContext(result.stagedBucket().getBaseSnapshotId(), offset));
+            assertThat(committed.committedIsReadable()).isTrue();
+            assertThat(committed.getCommittedSnapshotId())
+                    .isEqualTo(table.latestSnapshot().get().id());
+            return committed.getCommittedSnapshotId();
         }
-        return table.latestSnapshot().get().id();
     }
 
     private TableBucketWriteResult<PaimonWriteResult> roundTrip(
