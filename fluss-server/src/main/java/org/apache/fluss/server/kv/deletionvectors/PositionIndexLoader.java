@@ -38,19 +38,26 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
 
+import static org.apache.fluss.lake.deletionvectors.index.LakeIndexRegistration.EMPTY_LAKE;
+import static org.apache.fluss.utils.Preconditions.checkState;
+
 /** Downloads what moves a bucket's {@link PositionIndex} to the latest registered lake snapshot. */
 @Internal
 public final class PositionIndexLoader {
 
     private final TableBucket tableBucket;
+    private final boolean checkpointEnabled;
     private final PositionIndexStore store;
     private final SupplierWithException<Optional<LakeTable>, Exception> lakeTableSupplier;
 
+    /** Creates the loader for one bucket using its table's position index mode. */
     public PositionIndexLoader(
             TableBucket tableBucket,
+            boolean checkpointEnabled,
             PositionIndexStore store,
             SupplierWithException<Optional<LakeTable>, Exception> lakeTableSupplier) {
         this.tableBucket = tableBucket;
+        this.checkpointEnabled = checkpointEnabled;
         this.store = store;
         this.lakeTableSupplier = lakeTableSupplier;
     }
@@ -76,8 +83,16 @@ public final class PositionIndexLoader {
         List<RegisteredIndexDelta> deltasToLoad =
                 findIncrementalDeltas(registeredDeltas, currentSnapshotId);
         LocalBucketCheckpoint checkpoint = null;
-        // a new leader is on the empty lake, which is never registered
-        if (deltasToLoad == null) {
+        if (deltasToLoad == null && !checkpointEnabled) {
+            // Only the first load can start without a registered base in the benchmark.
+            checkState(
+                    currentSnapshotId == EMPTY_LAKE
+                            && registeredDeltas.get(0).getParentSnapshotId() == EMPTY_LAKE,
+                    "Missing position index history for bucket %s at snapshot %s.",
+                    tableBucket,
+                    currentSnapshotId);
+            deltasToLoad = registeredDeltas;
+        } else if (deltasToLoad == null) {
             // without a checkpoint, none of the bucket's deltas is dropped
             deltasToLoad = registeredDeltas;
             for (int i = registeredDeltas.size() - 1; i >= 0; i--) {
@@ -95,6 +110,10 @@ public final class PositionIndexLoader {
                 readableOffset,
                 checkpoint,
                 downloadDeltas(deltasToLoad, localDir));
+    }
+
+    boolean checkpointEnabled() {
+        return checkpointEnabled;
     }
 
     PositionIndexStore store() {

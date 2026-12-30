@@ -82,7 +82,7 @@ abstract class DeletionVectorManagerTestBase {
     void beforeEach() throws Exception {
         bucketDeltas = new TestingLocalBucketDeltas(BUCKET, tempDir);
         log = new TestingKvLog(new File(tempDir, "log"));
-        manager = openManager();
+        manager = openManager(true);
     }
 
     @AfterEach
@@ -91,7 +91,8 @@ abstract class DeletionVectorManagerTestBase {
         log.close();
     }
 
-    private DeletionVectorManager openManager() throws IOException {
+    /** Opens the bucket with the requested position index checkpoint policy. */
+    protected DeletionVectorManager openManager(boolean checkpointEnabled) throws IOException {
         return DeletionVectorManager.open(
                 BUCKET,
                 new File(tempDir, "kv"),
@@ -101,7 +102,10 @@ abstract class DeletionVectorManagerTestBase {
                 new DeletionVectorScheduler(
                         scheduler, loadScheduler, rebuildScheduler, checkpointScheduler),
                 new PositionIndexLoader(
-                        BUCKET, bucketDeltas.store(), this::readRegisteredSnapshots),
+                        BUCKET,
+                        checkpointEnabled,
+                        bucketDeltas.store(),
+                        this::readRegisteredSnapshots),
                 new PendingDeletesRebuilder(
                         log.newReader(this::runDuringNextRebuild), TestingKvLog.TABLE_INFO));
     }
@@ -110,7 +114,7 @@ abstract class DeletionVectorManagerTestBase {
     protected void changeLeader() throws IOException {
         manager.close();
         runAllTasks();
-        manager = openManager();
+        manager = openManager(true);
         manager.setReadBarrierOffset(logEndOffset);
         manager.markNeedsRebuild(highWatermark);
     }

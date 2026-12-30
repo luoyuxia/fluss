@@ -317,7 +317,9 @@ public final class DeletionVectorManager implements Closeable {
 
     @GuardedBy("this")
     private void maybeScheduleCheckpoint() {
-        if (!checkpointScheduled && positionIndex.needsCheckpoint()) {
+        if (positionIndexLoader.checkpointEnabled()
+                && !checkpointScheduled
+                && positionIndex.needsCheckpoint()) {
             checkpointScheduled = true;
             scheduler.schedulePositionIndexCheckpoint(this);
         }

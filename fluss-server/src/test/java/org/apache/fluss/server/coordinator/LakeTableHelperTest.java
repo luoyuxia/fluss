@@ -28,11 +28,14 @@ import org.apache.fluss.fs.FileSystem;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.fs.local.LocalFileSystem;
 import org.apache.fluss.lake.committer.LakeCommitResult;
+import org.apache.fluss.lake.deletionvectors.FilePos;
 import org.apache.fluss.lake.deletionvectors.index.FlussPositionIndexStore;
 import org.apache.fluss.lake.deletionvectors.index.LakeIndexRegistration;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.IndexDeltaWriter;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.PositionIndexDeltaBase;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.RegisteredIndexDelta;
+import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.StagedBucketWriter;
+import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
@@ -644,6 +647,128 @@ class LakeTableHelperTest {
                         .newDelta(new PositionIndexDeltaBase(base, maxFileId))) {
             return delta.finish().getManifest();
         }
+    }
+
+    @Test
+    void testPaimonRetentionUsesLastConfirmedBaseOfEachBucket() throws Exception {
+        long tableId = 44;
+        TablePath path = TablePath.of("test_db", "paimon_retention");
+        zookeeperClient.registerTable(path, createTableReg(tableId));
+        TableInfo table =
+                TableInfo.of(
+                        path,
+                        tableId,
+                        1,
+                        TableDescriptor.builder()
+                                .schema(DATA1_TABLE_DESCRIPTOR_PK.getSchema())
+                                .distributedBy(2, "a")
+                                .property(ConfigOptions.TABLE_DATALAKE_ENABLED, true)
+                                .property(
+                                        ConfigOptions.TABLE_DATALAKE_FORMAT, DataLakeFormat.PAIMON)
+                                .property(
+                                        ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED, true)
+                                .build(),
+                        remoteDataDir,
+                        0L,
+                        0L);
+        TableBucket a = new TableBucket(tableId, 0);
+        TableBucket b = new TableBucket(tableId, 1);
+        FlussPositionIndexStore store = new FlussPositionIndexStore(lakeDir(path, tableId));
+        List<Runnable> tasks = new ArrayList<>();
+        PositionIndexRetentionManager retention =
+                new PositionIndexRetentionManager(zookeeperClient, tasks::add);
+        LakeTableHelper helper = new LakeTableHelper(zookeeperClient, retention);
+        Map<TableBucket, Long> offsets = new HashMap<>();
+        List<FsPath> files = new ArrayList<>();
+        List<String> manifests = new ArrayList<>();
+        PositionIndexDeltaBase base = PositionIndexDeltaBase.EMPTY_LAKE;
+        for (int i = 1; i <= 60; i++) {
+            long id = 100 - i;
+            offsets.put(a, (long) i);
+            // B's last split before the first check reads the DV of R16 and commits R17.
+            boolean bAdvanced = i <= 17 || i > 20;
+            if (bAdvanced) {
+                offsets.put(b, (long) i);
+            }
+            FsPath file =
+                    LakeTableHelper.storeLakeTableOffsetsFile(
+                            remoteDataDir, path, new TableBucketOffsets(tableId, offsets));
+            files.add(file);
+            LakeTable.LakeSnapshotMetadata snapshot =
+                    new LakeTable.LakeSnapshotMetadata(id, file, file);
+            LakeIndexRegistration registration;
+            try (IndexDeltaWriter delta = store.newDelta(base)) {
+                addBucketDelta(store, delta, base, a, i);
+                if (bAdvanced) {
+                    addBucketDelta(store, delta, base, b, i);
+                }
+                registration = delta.finish();
+            }
+            String manifest = registration.getManifest();
+            manifests.add(manifest);
+            if (i == 21) {
+                assertThat(history(tableId)).hasSize(20);
+                assertThat(retention.earliestSnapshotIdToKeep(tableId)).isEqualTo(86L);
+                LakeTableHelper failing = new LakeTableHelper(rejectingWrites(), retention);
+                assertThatThrownBy(
+                                () ->
+                                        failing.registerLakeTableSnapshotV2(
+                                                table, snapshot, null, store, manifest))
+                        .isInstanceOf(StorageException.class);
+                assertThat(tasks).isEmpty();
+                assertThat(history(tableId)).hasSize(20);
+                assertThat(store.readDeltaManifest(manifests.get(0))).isNotNull();
+            }
+            helper.registerLakeTableSnapshotV2(table, snapshot, null, store, manifest);
+            if (i == 21) {
+                // R16 and the two registrations before it still survive after the write.
+                assertThat(history(tableId))
+                        .containsExactly(86L, 85L, 84L, 83L, 82L, 81L, 80L, 79L);
+                assertThat(store.readDeltaManifest(manifests.get(0))).isNotNull();
+                assertThat(tasks).hasSize(1);
+            }
+            tasks.forEach(Runnable::run);
+            tasks.clear();
+            if (i == 21) {
+                assertThatThrownBy(() -> store.readDeltaManifest(manifests.get(12)))
+                        .isInstanceOf(IOException.class);
+                assertThat(store.readDeltaManifest(manifests.get(13))).isNotNull();
+                assertThat(file.getFileSystem().exists(files.get(12))).isFalse();
+                assertThat(file.getFileSystem().exists(files.get(13))).isTrue();
+            }
+            base = new PositionIndexDeltaBase(id, registration.getMaxFileId());
+        }
+        // Both buckets subsequently advance every round. R33 and R49 trigger further trims.
+        assertThat(history(tableId)).hasSize(15).startsWith(54L).endsWith(40L);
+        assertThatThrownBy(() -> store.readDeltaManifest(manifests.get(44)))
+                .isInstanceOf(IOException.class);
+        assertThat(store.readDeltaManifest(manifests.get(45))).isNotNull();
+    }
+
+    private static void addBucketDelta(
+            FlussPositionIndexStore store,
+            IndexDeltaWriter delta,
+            PositionIndexDeltaBase base,
+            TableBucket bucket,
+            int round)
+            throws IOException {
+        try (StagedBucketWriter writer = store.stageBucket(bucket, base.getSnapshotId())) {
+            writer.put(new byte[] {1}, new FilePos(0, 0));
+            writer.addFile(0, "file-" + bucket.getBucket() + "-" + round);
+            delta.addStagedBucket(writer.finish());
+        }
+    }
+
+    private static ZooKeeperClient rejectingWrites() {
+        Configuration conf = new Configuration();
+        conf.set(ConfigOptions.REMOTE_DATA_DIR, remoteDataDir);
+        return new ZooKeeperClient(zookeeperClient.getCuratorFrameworkWrapper(), conf) {
+            @Override
+            public boolean tryWriteLakeTable(
+                    long tableId, LakeTable lakeTable, @Nullable Integer zkVersion) {
+                return false;
+            }
+        };
     }
 
     @ParameterizedTest

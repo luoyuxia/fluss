@@ -366,6 +366,28 @@ class DeletionVectorManagerTest extends DeletionVectorManagerTestBase {
         assertThat(tempDir.list()).noneMatch(name -> name.startsWith("kv"));
     }
 
+    @Test
+    void testSnapshotSwitchesWithoutCheckpoints() throws Exception {
+        manager.close();
+        manager = openManager(false);
+        for (int i = 1; i <= 60; i++) {
+            upsert("a");
+            commit(logEndOffset);
+            runNextAndAssertCaughtUp();
+            if (i > 1) {
+                assertThat(manager.getDeletionVectors(null).getLakeDeletionVectors())
+                        .containsOnly(entry("file" + (i - 1), bitmapOf(0)));
+            }
+            long snapshot = registerSnapshot("file" + i, logEndOffset, "a");
+            loadLatestSnapshot();
+            assertThat(read().getReadableSnapshotId()).isEqualTo(snapshot);
+            assertThat(checkpointScheduler.delays).isEmpty();
+            if (i > 1) {
+                bucketDeltas.dropOldestSnapshot();
+            }
+        }
+    }
+
     /** One checkpoint is scheduled at a time, and it is of the snapshot the leader is on then. */
     @Test
     void testCheckpoint() throws Exception {

@@ -32,6 +32,7 @@ import java.util.Collections;
 import java.util.TreeMap;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for {@link PositionIndexLoader}. */
 class PositionIndexLoaderTest {
@@ -48,7 +49,44 @@ class PositionIndexLoaderTest {
     void beforeEach() {
         localDir = new File(tempDir, "local");
         bucketDeltas = new TestingLocalBucketDeltas(BUCKET, tempDir);
-        loader = new PositionIndexLoader(BUCKET, bucketDeltas.store(), bucketDeltas::lakeTable);
+        loader = createLoader(true);
+    }
+
+    private PositionIndexLoader createLoader(boolean checkpointEnabled) {
+        return new PositionIndexLoader(
+                BUCKET, checkpointEnabled, bucketDeltas.store(), bucketDeltas::lakeTable);
+    }
+
+    @Test
+    void testFirstLoadSkipsDisabledCheckpoints() throws Exception {
+        loader = createLoader(false);
+        RegisteredIndexDelta first = register("file1", 10);
+        writeCheckpoint(first, "file1");
+        register("file2", 20);
+
+        LoadedSnapshot loaded = loader.loadLatestSnapshot(EMPTY_LAKE, localDir);
+        assertThat(loaded.checkpoint).isNull();
+        assertThat(loaded.deltas)
+                .flatExtracting(delta -> delta.getAddedFiles().values())
+                .containsExactly("file1", "file2");
+    }
+
+    @Test
+    void testLoadAfterManifestTruncation() throws Exception {
+        loader = createLoader(false);
+        RegisteredIndexDelta first = register("file1", 10);
+        RegisteredIndexDelta second = register("file2", 20);
+        register("file3", 30);
+        register("file4", 40);
+        bucketDeltas.dropOldestSnapshot();
+
+        assertThatThrownBy(() -> loader.loadLatestSnapshot(EMPTY_LAKE, localDir))
+                .hasMessageContaining("position index history");
+        assertThatThrownBy(() -> loader.loadLatestSnapshot(first.getSnapshotId(), localDir))
+                .hasMessageContaining("position index history");
+        assertThat(loader.loadLatestSnapshot(second.getSnapshotId(), localDir).deltas)
+                .flatExtracting(delta -> delta.getAddedFiles().values())
+                .containsExactly("file3", "file4");
     }
 
     @Test

@@ -24,6 +24,7 @@ import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.server.coordinator.LakeTableHelper.SnapshotRetention;
+import org.apache.fluss.server.utils.LakeStorageUtils;
 import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.server.zk.data.PartitionRegistration;
 import org.apache.fluss.server.zk.data.lake.LakeTable;
@@ -36,6 +37,7 @@ import java.io.IOException;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -49,6 +51,9 @@ import static org.apache.fluss.lake.committer.LakeCommitResult.KEEP_ALL_PREVIOUS
  * <p>Each lake snapshot registered in ZooKeeper points to one table-wide index delta. Its manifest
  * identifies the base snapshot and the buckets that changed. Each bucket's part updates the mapping
  * from primary keys to data files and row positions.
+ *
+ * <p>The fixed-leader Paimon benchmark skips checkpoints. It uses the last base snapshot confirmed
+ * by every tiered bucket instead. See {@link #findLastConfirmedSnapshot}.
  *
  * <p>A checkpoint holds one bucket's full index after applying a particular delta. Its manifest
  * lists the index SSTs and maps file IDs to data files. Recovery locates the checkpoint by bucket
@@ -91,7 +96,7 @@ final class PositionIndexRetentionManager {
     // Check retention when the retained delta count reaches a multiple of this value.
     private static final int INDEX_DELTAS_PER_RETENTION_CHECK = 20;
 
-    // Keep this many deltas before the oldest of the live buckets' latest checkpoints.
+    // Keep this many deltas before the retention boundary.
     private static final int EXTRA_DELTAS_TO_KEEP = 2;
 
     private final ZooKeeperClient zkClient;
@@ -140,13 +145,13 @@ final class PositionIndexRetentionManager {
         long tableId = table.getTableId();
         try {
             // The merged offsets cover all tiered buckets, including idle ones.
-            Set<TableBucket> buckets =
-                    new LakeTable(history)
-                            .getOrReadLatestTableSnapshot()
-                            .getBucketLogEndOffset()
-                            .keySet();
-            int firstKept =
-                    findOldestCheckpoint(table, store, history, buckets) - EXTRA_DELTAS_TO_KEEP;
+            Map<TableBucket, Long> offsets =
+                    new LakeTable(history).getOrReadLatestTableSnapshot().getBucketLogEndOffset();
+            int boundary =
+                    LakeStorageUtils.isPaimonDvBenchmark(table)
+                            ? findLastConfirmedSnapshot(history, offsets)
+                            : findOldestCheckpoint(table, store, history, offsets.keySet());
+            int firstKept = boundary - EXTRA_DELTAS_TO_KEEP;
             if (firstKept > 0) {
                 // Ignore a late check if the boundary already advanced or the table was dropped.
                 earliestSnapshotIdsToKeep.replace(
@@ -157,6 +162,40 @@ final class PositionIndexRetentionManager {
         } catch (Exception e) {
             LOG.warn("Failed to check position index retention for table {}.", tableId, e);
         }
+    }
+
+    /**
+     * A DV log split advances a bucket's offset only after reading its leader's DVs on the
+     * registered base. If all offsets have advanced since R, each leader has loaded R or a later
+     * base. Unchanged offsets, including those inherited by idle buckets, give no such evidence.
+     *
+     * <p>Offsets are monotonic for the single-writer benchmark. Check the previous snapshot first
+     * for the common case, then binary-search older registrations if a bucket is lagging.
+     */
+    private static int findLastConfirmedSnapshot(
+            List<LakeSnapshotMetadata> history, Map<TableBucket, Long> latest) throws IOException {
+        if (latest.isEmpty()) {
+            return -1;
+        }
+        int low = 0;
+        int high = history.size() - 2;
+        int candidate = high;
+        while (low <= high) {
+            Map<TableBucket, Long> earlier =
+                    new LakeTable(history.get(candidate))
+                            .getOrReadLatestTableSnapshot()
+                            .getBucketLogEndOffset();
+            boolean allAdvanced =
+                    latest.entrySet().stream()
+                            .allMatch(e -> e.getValue() > earlier.getOrDefault(e.getKey(), 0L));
+            if (allAdvanced) {
+                low = candidate + 1;
+            } else {
+                high = candidate - 1;
+            }
+            candidate = (low + high) >>> 1;
+        }
+        return high;
     }
 
     /**

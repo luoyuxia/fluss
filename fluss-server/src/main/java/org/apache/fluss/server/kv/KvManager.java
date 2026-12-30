@@ -47,6 +47,7 @@ import org.apache.fluss.server.log.LogManager;
 import org.apache.fluss.server.log.LogTablet;
 import org.apache.fluss.server.metrics.group.TabletServerMetricGroup;
 import org.apache.fluss.server.storage.LocalDiskManager;
+import org.apache.fluss.server.utils.LakeStorageUtils;
 import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.BufferAllocator;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.BufferAllocatorUtil;
@@ -845,6 +846,7 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
         }
         return new PositionIndexLoader(
                 tableBucket,
+                !LakeStorageUtils.isPaimonDvBenchmark(tableInfo),
                 new FlussPositionIndexStore(FlussPaths.remoteLakeTableSnapshotDir(tableInfo, conf)),
                 () -> zkClient.getLakeTable(tableBucket.getTableId()));
     }

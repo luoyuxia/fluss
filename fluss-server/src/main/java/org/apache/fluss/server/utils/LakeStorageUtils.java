@@ -19,7 +19,9 @@ package org.apache.fluss.server.utils;
 
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.config.TableConfig;
 import org.apache.fluss.metadata.DataLakeFormat;
+import org.apache.fluss.metadata.TableInfo;
 
 import javax.annotation.Nullable;
 
@@ -32,6 +34,16 @@ import static org.apache.fluss.utils.PropertiesUtils.extractPrefix;
 
 /** Utils for Fluss lake storage. */
 public class LakeStorageUtils {
+
+    /** Only the Paimon DV benchmark trims index history without writing checkpoints. */
+    public static boolean isPaimonDvBenchmark(TableInfo table) {
+        TableConfig config = table.getTableConfig();
+        return table.hasPrimaryKey()
+                && !table.isPartitioned()
+                && config.isDataLakeEnabled()
+                && config.isDeletionVectorsEnabled()
+                && config.getDataLakeFormat().orElse(null) == DataLakeFormat.PAIMON;
+    }
 
     @Nullable
     public static Map<String, String> generateDefaultTableLakeOptions(Configuration clusterConf) {
