@@ -3,7 +3,7 @@
 
 # Paimon 主键表的维护开销对比实验
 
-> **分支起点**　Apache Fluss `upstream/main` 的 [`fca47be09`][f-rev]。本次提交只保存实验设计、历史分项记录和[文件级模型数据](compaction-model.md)。方案 C 的 Paimon 集成和端到端 Benchmark 尚未实现。
+> **分支起点**　Apache Fluss `upstream/main` 的 [`fca47be09`][f-rev]。方案 C1 已接入 Paimon 追加写入和位置增量传递，快照可见性与端到端性能仍待验证。首轮实验固定 Leader，关闭位置索引 Checkpoint，截断索引 Manifest 历史，不测切主和恢复。历史估算见[文件级模型数据](compaction-model.md)。
 >
 > **核心问题**　直接使用 Paimon 主键表，和引入 Fluss 维护主键、将数据写入开启 DV 的 Paimon Append Table，哪条路径处理同一批更新的总成本更低？行宽、更新分布和读写比例如何影响结果？
 
@@ -218,7 +218,7 @@ C 在 TabletServer 上使用 [RocksDB 批量查位置][f-index]。位置索引�
 
 每档行宽分别报告 C 相对 A、C 相对 B 的绝对差值。针对每个指标，只有从较高成本变为较低成本，才报告发生交叉的实测区间。若未观察到交叉，不外推阈值。
 
-还需记录数据的可压缩性、每文件行数及文件数量。B 对历史 Lookup 做了列裁剪，若 L0 大多直接升级，增加行宽未必显著放大 Lookup 成本。C 可能因为文件数增加而重写更多 DV 索引文件。
+还需记录数据的可压缩性、每文件行数及文件数量。B 对历史 Lookup 做了列裁剪，若 L0 大多直接升级，增加行宽未必显著放大 Lookup 成本。C1 按桶重写 DV。在变更桶数相同的情况下，数据文件变多可能增加每个桶的位图条目和索引字节数。
 
 **取版本号也可能读出完整 Value。** 在主线的 [普通整行 WAL 更新路径][f-version-write]上，即使可以略过旧行的业务合并，启用 DV 后仍要取得被覆盖的版本号。[`lookupVersionOffset`][f-version] 先查 PreWriteBuffer，未命中时 [`lookupRocksDB`][f-get] 调用 `rocksDBKv.get` 获取编码后的完整值，再读版本标记。命中缓存时不一定发生磁盘读取。这里要分别统计返回的 Value 字节、实际磁盘读字节和解码 CPU。B 的历史 Lookup 在第 3.1 节所列条件下可以跳过业务列，这一点可能缩小 C 在宽行上的优势。
 
@@ -287,17 +287,19 @@ RocksDB 常规归并通常可以把业务 Value 当作编码后的字节串处�
 |---|---|---|
 | Fluss 全量状态 | 维护每个存活键的当前值，持久化并复制日志，运行 Coordinator 和 TabletServer | 全行 KV 的本地 I/O 和 Compaction，快照上传与保留，副本通信、日志及后台服务资源 |
 | 文件和行号 | 在实际追加和滚动文件的边界取得物理位置。一个 Bucket 的索引必须能解析到正确的分区和文件 | Writer 跟踪、文件映射表、索引排序与 Spill |
-| 持久化 DV | 每个文件先合并本轮所有位置，再与基准快照已有 DV 取并集。明确由哪个任务负责同一 DV 索引文件 | 旧 DV 读取、修改及未修改位图重写、Manifest I/O |
+| 持久化 DV | 每个有湖内删除的桶由一个 Writer 加载基准快照中已有的 DV，按数据文件加入本轮新增的删除位置 | 旧 DV 读取、修改及未修改位图重写、Manifest I/O |
 | 快照发布 | Paimon 的新行和旧行屏蔽必须同一快照可见。Fluss 只发布匹配的快照、索引和各 Bucket 进度 | 提交冲突、重试、索引加载及快照切换的 CPU 和 I/O |
 | 索引生命周期 | 记录增量、删除映射和检查点。在切主后恢复位置，回放尚未物化的删除 | RocksDB 读写、后台 Compaction、检查点、远端日志和恢复 I/O |
 | 文件重写 | 小文件合并或回收失效行时，重建所有搬迁行的位置，并处理重写期间到达的更新 | 数据文件重写、位置重映射和重新发布 |
 | 失去湖侧主键约束 | 原型限定由 Fluss 维护主键语义，其他写入方或外部重写须协调索引变更 | 额外协调成本、读性能变化、支持范围 |
 
-**Paimon DV 也可能有写放大。** C 使用[固定分桶的 Append 写入路径][p-dv-factory]。[BucketedDvMaintainer][p-maintain] 将同一个桶内各数据文件的位图写入同一个 DV 索引文件。即使只更新一个文件，持久化时也可能重写同桶其他文件的位图。记录每轮更新的桶数、DV 索引写入字节数和真正改变的位数。
+**C1 的 DV 按桶重写。** 在 Paimon 2.1 的[固定分桶追加表][p-dv-factory]中，Writer 第一次收到非空的湖内删除位置时，[加载基准快照中该桶的所有已有位图][p-dv-load]。只要有一个位置从有效变为已删除，[BucketedDvMaintainer][p-maintain] 就将该桶所有位图写入一份新的 DV 索引文件。例如，同桶的 F1、F2 已有位图，本轮只删除 F1 的一行，F2 的位图也会写入新索引。这个过程无需重写 F1 或 F2 的 Parquet 数据。没有湖内删除位置时，Writer 跳过旧 DV 的读取和重写。若收到的全是已删除位置，则读取旧 DV 后跳过写入。
+
+**用 E2 和 E7 隔离这笔成本。** 固定本轮新增删除位置数和命中的桶数，改变这些桶已有的 DV 字节数。再固定每桶已有的 DV 大小和本轮新增删除位置总数，将删除集中到少量桶或分散到更多桶。每轮分桶记录旧 DV 读取字节、新 DV 写入字节、合并与序列化的 CPU 时间，单列 Manifest I/O。另以纯插入轮核对 DV 读写是否为零。通过这两组对照判断历史位图大小和更新分布对成本的影响。
 
 **验证提交边界。** 可参考 Paimon 的 [Spark 写入路径][p-spark]，把索引的增删和新数据一起交给 [DataIncrement][p-inc] 所在的提交路径。[FileStoreCommitImpl][p-commit] 对普通变更和 Compact 变更可能分别提交，不能假设一次方法调用只产生一个快照。检查中间快照是否出现新旧版本同时可见，或两者都不可见。Paimon 的快照提交与 Fluss 元数据注册还存在独立的故障窗口。
 
-**索引维护不能漏算。** 主线的 [DeletionVectorManager][f-manager] 会批量查询位置索引并应用删除。作为恢复方案的参考，[PR #5830](https://github.com/apache/fluss/pull/5830) 中的 [Checkpoint Writer][f-cp] 会遍历位置索引并生成 SST。该实现尚未包含在本分支的起始提交中。稳态实验至少覆盖多个检查点。若后续换成增量 Checkpoint 或其他实现，结果应标注版本。另需测量 [Append Compaction][p-append-compact] 回收失效行后更新位置的代价。
+**索引维护不能漏算。** 主线的 [DeletionVectorManager][f-manager] 会批量查询位置索引并应用删除。作为恢复方案的参考，[PR #5830](https://github.com/apache/fluss/pull/5830) 中的 [Checkpoint Writer][f-cp] 会遍历位置索引并生成 SST。该实现尚未包含在本分支的起始提交中。首轮实验单列位置增量 SST 的暂存、提交时重写和加载开销。若后续评估恢复成本，再启用位置索引 Checkpoint，覆盖多个检查点并记录实现版本。另需测量 [Append Compaction][p-append-compact] 回收失效行后更新位置的代价。
 
 ### 4.1 本地磁盘可能决定方案 C 的经济性
 
@@ -433,6 +435,7 @@ Fluss PK 的 Arrow 日志批次 + 原始 offset + ChangeType
 | 网络 / 百万事件 | 计入客户端发送、重分区、Fluss 副本同步和 Tiering 传输。统一从发送端统计 |
 | 远端写入比 | 窗口内及追平阶段的远端物理写字节 / D，同时报告压缩率 |
 | 数据文件重写比 | Compaction 输出数据文件字节 / 首次写出的数据文件字节。分母为零时报告绝对字节数 |
+| 每个新增删除位置的 DV I/O | 将测量窗口内旧 DV 的读取字节和新 DV 的写入字节分别求和，各自除以窗口内实际新增的删除位置总数。按 `(bucket, fileName, rowPosition)` 去重，基准快照中已删除的位置不计入分母。分母为零时仅报绝对字节数 |
 | 内存和空间 | 进程总内存峰值、内存占用时间积分，以及本地和远端的活动状态、保留历史、日志副本与缓存占用 |
 | 请求和费用 | GET、PUT、LIST、DELETE 次数和存储时长。若换算费用，给出机器、存储、请求及流量的计价口径 |
 
@@ -567,6 +570,7 @@ Fluss PK 的 Arrow 日志批次 + 原始 offset + ChangeType
 [p-upgrade]: https://github.com/apache/paimon/blob/release-2.1.0/paimon-core/src/main/java/org/apache/paimon/mergetree/compact/LookupMergeTreeCompactRewriter.java#L138-L173
 [p-iterate]: https://github.com/apache/paimon/blob/release-2.1.0/paimon-core/src/main/java/org/apache/paimon/mergetree/compact/ChangelogMergeTreeRewriter.java#L125-L225
 [p-compact]: https://github.com/apache/paimon/blob/release-2.1.0/paimon-core/src/main/java/org/apache/paimon/mergetree/compact/MergeTreeCompactTask.java#L85-L164
+[p-dv-load]: https://github.com/apache/paimon/blob/release-2.1.0/paimon-core/src/main/java/org/apache/paimon/deletionvectors/BucketedDvMaintainer.java#L164-L171
 [p-maintain]: https://github.com/apache/paimon/blob/release-2.1.0/paimon-core/src/main/java/org/apache/paimon/deletionvectors/BucketedDvMaintainer.java#L61-L121
 [p-dv-factory]: https://github.com/apache/paimon/blob/release-2.1.0/paimon-core/src/main/java/org/apache/paimon/AppendOnlyFileStore.java#L96-L129
 [p-spark]: https://github.com/apache/paimon/blob/release-2.1.0/paimon-spark/paimon-spark-common/src/main/scala/org/apache/paimon/spark/write/PaimonDeltaWriteBase.scala#L175-L224

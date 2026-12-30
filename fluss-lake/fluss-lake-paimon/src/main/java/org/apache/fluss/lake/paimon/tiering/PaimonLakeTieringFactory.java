@@ -42,6 +42,9 @@ public class PaimonLakeTieringFactory
     @Override
     public LakeWriter<PaimonWriteResult> createLakeWriter(WriterInitContext writerInitContext)
             throws IOException {
+        if (writerInitContext.tableInfo().getTableConfig().isDeletionVectorsEnabled()) {
+            return PaimonDeletionVectorWriter.open(paimonCatalogProvider, writerInitContext);
+        }
         return new PaimonLakeWriter(paimonCatalogProvider, writerInitContext);
     }
 

@@ -17,7 +17,12 @@
 
 package org.apache.fluss.lake.paimon.tiering;
 
+import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.StagedBucketDelta;
+import org.apache.fluss.lake.writer.StagedBucketProvider;
+
 import org.apache.paimon.table.sink.CommitMessage;
+
+import javax.annotation.Nullable;
 
 import java.io.Serializable;
 import java.util.ArrayList;
@@ -28,17 +33,31 @@ import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
 /** The write result of Paimon lake writer to pass to committer to commit. */
-public final class PaimonWriteResult implements Serializable {
+public final class PaimonWriteResult implements Serializable, StagedBucketProvider {
 
     private static final long serialVersionUID = 1L;
 
     private final List<CommitMessage> commitMessages;
+    @Nullable private final StagedBucketDelta stagedBucket;
 
     /** Creates a write result containing all commit messages produced by one lake writer. */
     public PaimonWriteResult(List<CommitMessage> commitMessages) {
+        this(commitMessages, null);
+    }
+
+    PaimonWriteResult(
+            List<CommitMessage> commitMessages, @Nullable StagedBucketDelta stagedBucket) {
         checkNotNull(commitMessages, "commitMessages must not be null");
         checkArgument(!commitMessages.isEmpty(), "commitMessages must not be empty");
         this.commitMessages = Collections.unmodifiableList(new ArrayList<>(commitMessages));
+        this.stagedBucket = stagedBucket;
+    }
+
+    /** Returns the bucket's staged position index for the Fluss tiering committer. */
+    @Nullable
+    @Override
+    public StagedBucketDelta stagedBucket() {
+        return stagedBucket;
     }
 
     /** Returns all commit messages produced by the lake writer. */

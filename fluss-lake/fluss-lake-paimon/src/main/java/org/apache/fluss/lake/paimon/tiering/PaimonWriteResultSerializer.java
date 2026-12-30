@@ -17,7 +17,10 @@
 
 package org.apache.fluss.lake.paimon.tiering;
 
+import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.StagedBucketDelta;
+import org.apache.fluss.lake.deletionvectors.index.StagedBucketDeltaJsonSerde;
 import org.apache.fluss.lake.serializer.SimpleVersionedSerializer;
+import org.apache.fluss.utils.json.JsonSerdeUtils;
 
 import org.apache.paimon.io.DataInputViewStreamWrapper;
 import org.apache.paimon.io.DataOutputSerializer;
@@ -31,7 +34,7 @@ import java.util.List;
 /** The {@link SimpleVersionedSerializer} for {@link PaimonWriteResult}. */
 public class PaimonWriteResultSerializer implements SimpleVersionedSerializer<PaimonWriteResult> {
 
-    private static final int CURRENT_VERSION = 1;
+    private static final int CURRENT_VERSION = 2;
 
     private final CommitMessageSerializer messageSer = new CommitMessageSerializer();
 
@@ -44,24 +47,33 @@ public class PaimonWriteResultSerializer implements SimpleVersionedSerializer<Pa
     public byte[] serialize(PaimonWriteResult paimonWriteResult) throws IOException {
         DataOutputSerializer output = new DataOutputSerializer(64);
         messageSer.serializeList(paimonWriteResult.commitMessages(), output);
+        StagedBucketDelta staged = paimonWriteResult.stagedBucket();
+        output.writeBoolean(staged != null);
+        if (staged != null) {
+            output.write(
+                    JsonSerdeUtils.writeValueAsBytes(staged, StagedBucketDeltaJsonSerde.INSTANCE));
+        }
         return output.getCopyOfBuffer();
     }
 
     @Override
     public PaimonWriteResult deserialize(int version, byte[] serialized) throws IOException {
         if (version != CURRENT_VERSION) {
-            throw new UnsupportedOperationException(
-                    "Expecting PaimonWriteResult version to be "
-                            + CURRENT_VERSION
-                            + ", but found "
-                            + version
-                            + ".");
+            throw new UnsupportedOperationException("Unknown PaimonWriteResult version " + version);
         }
         try (DataInputViewStreamWrapper input =
                 new DataInputViewStreamWrapper(new ByteArrayInputStream(serialized))) {
             List<CommitMessage> commitMessages =
                     messageSer.deserializeList(messageSer.getVersion(), input);
-            return new PaimonWriteResult(commitMessages);
+            if (!input.readBoolean()) {
+                return new PaimonWriteResult(commitMessages);
+            }
+            // The enclosing Flink serializer frames each result with its byte length.
+            byte[] staged = new byte[input.available()];
+            input.readFully(staged);
+            return new PaimonWriteResult(
+                    commitMessages,
+                    JsonSerdeUtils.readValue(staged, StagedBucketDeltaJsonSerde.INSTANCE));
         }
     }
 }
