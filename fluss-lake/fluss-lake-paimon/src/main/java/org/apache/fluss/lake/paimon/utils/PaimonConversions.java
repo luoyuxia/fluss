@@ -512,8 +512,12 @@ public class PaimonConversions {
                     column.getComment().orElse(null));
         }
 
-        // set pk
-        if (tableDescriptor.hasPrimaryKey()) {
+        // Fluss maintains the primary key and supplies deletes by position. Keep the same
+        // bucket keys and count so each append file belongs to exactly one Fluss bucket.
+        boolean flussDeletionVectors =
+                Configuration.fromMap(tableDescriptor.getProperties())
+                        .get(ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED);
+        if (tableDescriptor.hasPrimaryKey() && !flussDeletionVectors) {
             schemaBuilder.primaryKey(
                     tableDescriptor.getSchema().getPrimaryKey().get().getColumnNames());
             options.set(
@@ -529,6 +533,15 @@ public class PaimonConversions {
         tableDescriptor
                 .getCustomProperties()
                 .forEach((k, v) -> setFlussPropertyToPaimon(k, v, options));
+
+        if (flussDeletionVectors) {
+            // Apply the benchmark layout after forwarding custom Paimon options.
+            options.remove(CoreOptions.PRIMARY_KEY);
+            options.remove(CoreOptions.CHANGELOG_PRODUCER);
+            options.remove(CoreOptions.BUCKET_FUNCTION_TYPE);
+            options.set(CoreOptions.FILE_FORMAT, CoreOptions.FILE_FORMAT_PARQUET);
+            options.set(CoreOptions.DELETION_VECTORS_ENABLED, true);
+        }
 
         // #4102: newly created lake tables are always clean (system columns are rejected above), so
         // a lake-enabled table must advertise its LakeStream state to Paimon.

@@ -106,11 +106,11 @@ Paimon 在同一快照 S' 提交数据文件和 DV 变更
 - **Lake DV** 描述相对于基准快照 S 新增的失效位置。入湖任务据此生成需要写入 Paimon 的删除位置。
 - **Paimon DV** 是湖快照的一部分。提交后，仅用 Paimon 读取 S' 就应得到该进度对应的正确结果。Fluss 的内存位图不能代替这一步。
 
-Paimon [Append Table 行级操作][p-append]已支持 `deletion-vectors.enabled=true`。Fluss [当前建表转换][f-convert]会把主键声明传到 Paimon，[当前 Writer][f-writer]按目标表主键选择写入路径。因此 C 需要新的映射和提交逻辑。只切换配置或沿用依赖 COMPACT 的 Paimon 原型，都不能证明 C 的收益。主线已有的 [日志过滤][f-filter]、[位置查询][f-index]和 [Iceberg 写入器][f-ice]是可借鉴的代码路径。
+Paimon [Append Table 行级操作][p-append]已支持 `deletion-vectors.enabled=true`。Fluss [原有建表转换][f-convert]会把主键声明传到 Paimon，[原有 Writer][f-writer]按目标表主键选择写入路径。实验分支在 Fluss 主键表开启 `table.datalake.deletion-vectors.enabled=true` 时，将其映射到与 Fluss 分桶一致的 Paimon Append Only 表。仅设置 `paimon.deletion-vectors.enabled=true` 仍会得到 Paimon 主键表。只切换配置或沿用依赖 COMPACT 的 Paimon 原型，都不能证明 C 的收益。主线已有的 [日志过滤][f-filter]、[位置查询][f-index]和 [Iceberg 写入器][f-ice]是可借鉴的代码路径。
 
 ### 2.3 三张 Paimon 表的示意 DDL
 
-示例使用 Paimon Catalog 下的 Flink SQL。A 和 B 接收相同输入。C 的上游另建以 `id` 为主键的 Fluss 表，首轮使用普通非分桶 Append Table 验证行位置和删除语义。下面只展示湖表结构。
+示例使用 Paimon Catalog 下的 Flink SQL。A 和 B 接收相同输入。C 通过 Fluss 创建主键为 `id`、按 `id` 分 16 桶的表。下面的 C 仅展示对应的湖表结构，实际由 Fluss 创建。
 
 ```sql
 -- A
@@ -147,13 +147,14 @@ CREATE TABLE orders_log (
     row_version BIGINT,
     payload BYTES
 ) WITH (
-    'bucket' = '-1',
+    'bucket' = '16',
+    'bucket-key' = 'id',
     'file.format' = 'parquet',
     'deletion-vectors.enabled' = 'true'
 );
 ```
 
-在 C 中，`id` 是普通列。直接连续追加两行相同的 `id` 会保留两个版本。只有入湖任务同时提交旧位置的 DV，读者才能看到期望的主键快照。原型还需保留从湖文件回到 Fluss Bucket 的归属信息。首轮建议每个数据文件只接收一个 Fluss Bucket 的行，后续跨 Bucket 合并时再验证重新路由。
+在 C 中，`id` 是普通列。直接连续追加两行相同的 `id` 会保留两个版本。只有入湖任务同时提交旧位置的 DV，读者才能看到期望的主键快照。Paimon 沿用 Fluss 的桶数和分桶键。Tiering 将 Fluss Bucket ID 直接传给 Paimon Writer，按文件的 Bucket ID 维护位置索引、DV 和 Compaction。
 
 ### 2.4 同一组更新在三条路径中的结果
 
@@ -292,7 +293,7 @@ RocksDB 常规归并通常可以把业务 Value 当作编码后的字节串处�
 | 文件重写 | 小文件合并或回收失效行时，重建所有搬迁行的位置，并处理重写期间到达的更新 | 数据文件重写、位置重映射和重新发布 |
 | 失去湖侧主键约束 | 原型限定由 Fluss 维护主键语义，其他写入方或外部重写须协调索引变更 | 额外协调成本、读性能变化、支持范围 |
 
-**Paimon DV 也可能有写放大。** 对普通非分桶 Append Table，[AppendDeleteFileMaintainer][p-maintain] 会合并单个数据文件的旧 DV。若同一个 DV 索引文件中还有其他数据文件的位图，持久化时可能把未改变的位图一并写出。分桶路径使用[不同的维护粒度][p-dv-factory]。两者分开报告，尤其要记录每轮触达的 DV 索引文件数以及真正改变的位数。
+**Paimon DV 也可能有写放大。** C 使用[固定分桶的 Append 写入路径][p-dv-factory]。[BucketedDvMaintainer][p-maintain] 将同一个桶内各数据文件的位图写入同一个 DV 索引文件。即使只更新一个文件，持久化时也可能重写同桶其他文件的位图。记录每轮更新的桶数、DV 索引写入字节数和真正改变的位数。
 
 **验证提交边界。** 可参考 Paimon 的 [Spark 写入路径][p-spark]，把索引的增删和新数据一起交给 [DataIncrement][p-inc] 所在的提交路径。[FileStoreCommitImpl][p-commit] 对普通变更和 Compact 变更可能分别提交，不能假设一次方法调用只产生一个快照。检查中间快照是否出现新旧版本同时可见，或两者都不可见。Paimon 的快照提交与 Fluss 元数据注册还存在独立的故障窗口。
 
@@ -375,7 +376,7 @@ Fluss PK 的 Arrow 日志批次 + 原始 offset + ChangeType
 - **全链路预算。** 每组使用相同的总 CPU、内存和本地盘预算，使用同一远端存储环境。A、B 可把预算用于 Paimon 作业。C 要在相同总额中分配 Fluss 服务、写入和 Tiering 资源，不能额外免费提供 Fluss 集群。固定部署的空闲开销计入主结果。
 - **计量边界。** 以共同输入交给各自写入客户端为起点，计入客户端、处理作业、状态、存储、副本、网络和维护的成本。公共的离线事件生成、只做结果验证的读取单列。不同路径需要的专属队列或恢复日志计入对应组。
 - **可靠性。** 三组使用相同的可重放输入、故障模型和已提交数据不丢失要求。记录副本数、持久化选项、Checkpoint 周期和外部依赖。若实现提供的保障不同，标明差异及其资源开销。
-- **文件与布局。** 固定 Parquet 编码、压缩算法、目标文件和 Row Group 大小。A、B 使用相同分桶。C 记录 Fluss Bucket 数、湖表布局和文件归属。行级写入与 Arrow 批写分开跑，避免混淆编码和主键维护收益。
+- **文件与布局。** 固定 Parquet 编码、压缩算法、目标文件和 Row Group 大小。A、B 和 C 使用相同的分桶键和桶数，C 的湖表与 Fluss 逐桶对应。行级写入与 Arrow 批写分开跑，避免混淆编码和主键维护收益。
 - **维护终点。** 相同快照保留政策下，等待三组完成同一批输入，记录各自追平开销。持续写入期间检查积压、无效行比例和占用空间。后台维护未完成时，补测达到相同空间预算所需的回收成本。
 - **缓存。** 分开报告冷启动、预热后和工作集超出缓存三种情况。B 记录本地 Lookup File 和远端 SST 状态，C 记录 RocksDB Block Cache，三组均记录 OS 缓存控制方式。
 - **调优。** 同一轮先使用可比默认配置，再给三组相同调优预算。A 调整合并策略，B 另测 Lookup Cache 和远端 SST，C 调整索引缓存与检查点。调优后仍须落在同一总资源和存储预算内。
@@ -412,7 +413,7 @@ Fluss PK 的 Arrow 日志批次 + 原始 offset + ChangeType
 ### 6.1 第一轮执行步骤
 
 1. **先跑 A、B。** 两组直接写 Paimon，用第 2.4 节的四次变更和第 8 节的校验检查结果。C 需要完整原型。单独测得的索引或 Writer 数字只用于定位开销。
-2. **准备存量。** 建议从 1,000 万个键开始。A、B 各 16 个 Paimon Bucket，C 使用 16 个 Fluss Bucket 与非分桶湖表。单列初始导入、索引构建成本，并报告包含初始化的全程总量。
+2. **准备存量。** 建议从 1,000 万个键开始。A、B、C 均使用 16 个 Paimon Bucket，C 同时使用 16 个 Fluss Bucket。单列初始导入、索引构建成本，并报告包含初始化的全程总量。
 3. **控制行宽。** 固定 `id BIGINT`、`row_version BIGINT`，调整 `payload` 长度。第一组保持列数不变，第二组在相近行宽下改变列数。固定生成规则，补跑高压缩和低压缩载荷。
 4. **统一负载。** 先用纯更新和相同目标键序列。预跑最宽行，选择三组都能持续处理的固定速率。用共同的事件窗口对齐写入及维护，记录实际提交边界。若某组持续积压，标注无法承载该负载，不用更少的完成量做比较。
 5. **分离写入和读取。** 先测只写加维护，待相同输入前缀可读后，再对冻结快照执行相同的查询。E8 每轮包括全表聚合、主键范围过滤和非键谓词。对齐查询引擎、并行度和投影列，校验各组返回值。另做真实读写混跑验证资源竞争。
@@ -566,8 +567,8 @@ Fluss PK 的 Arrow 日志批次 + 原始 offset + ChangeType
 [p-upgrade]: https://github.com/apache/paimon/blob/release-2.1.0/paimon-core/src/main/java/org/apache/paimon/mergetree/compact/LookupMergeTreeCompactRewriter.java#L138-L173
 [p-iterate]: https://github.com/apache/paimon/blob/release-2.1.0/paimon-core/src/main/java/org/apache/paimon/mergetree/compact/ChangelogMergeTreeRewriter.java#L125-L225
 [p-compact]: https://github.com/apache/paimon/blob/release-2.1.0/paimon-core/src/main/java/org/apache/paimon/mergetree/compact/MergeTreeCompactTask.java#L85-L164
-[p-maintain]: https://github.com/apache/paimon/blob/release-2.1.0/paimon-core/src/main/java/org/apache/paimon/deletionvectors/append/AppendDeleteFileMaintainer.java#L130-L180
-[p-dv-factory]: https://github.com/apache/paimon/blob/release-2.1.0/paimon-core/src/main/java/org/apache/paimon/deletionvectors/append/BaseAppendDeleteFileMaintainer.java#L63-L85
+[p-maintain]: https://github.com/apache/paimon/blob/release-2.1.0/paimon-core/src/main/java/org/apache/paimon/deletionvectors/BucketedDvMaintainer.java#L61-L121
+[p-dv-factory]: https://github.com/apache/paimon/blob/release-2.1.0/paimon-core/src/main/java/org/apache/paimon/AppendOnlyFileStore.java#L96-L129
 [p-spark]: https://github.com/apache/paimon/blob/release-2.1.0/paimon-spark/paimon-spark-common/src/main/scala/org/apache/paimon/spark/write/PaimonDeltaWriteBase.scala#L175-L224
 [p-inc]: https://github.com/apache/paimon/blob/release-2.1.0/paimon-core/src/main/java/org/apache/paimon/io/DataIncrement.java#L29-L56
 [p-commit]: https://github.com/apache/paimon/blob/release-2.1.0/paimon-core/src/main/java/org/apache/paimon/operation/FileStoreCommitImpl.java#L339-L399

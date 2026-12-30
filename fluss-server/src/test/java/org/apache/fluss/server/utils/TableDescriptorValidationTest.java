@@ -1003,17 +1003,25 @@ class TableDescriptorValidationTest {
         assertThatThrownBy(() -> validate(table, DataLakeFormat.ICEBERG))
                 .isInstanceOf(InvalidTableException.class)
                 .hasMessage("Creating tables with deletion vectors is not supported yet.");
-        assertThatThrownBy(() -> validate(table, DataLakeFormat.PAIMON))
+        assertThatCode(() -> validate(table, DataLakeFormat.PAIMON)).doesNotThrowAnyException();
+        TableDescriptor partitioned =
+                TableDescriptor.builder(table)
+                        .schema(
+                                Schema.newBuilder()
+                                        .fromSchema(TestData.DATA1_SCHEMA)
+                                        .primaryKey("a", "b")
+                                        .build())
+                        .partitionedBy("b")
+                        .distributedBy(3, "a")
+                        .build();
+        assertThatThrownBy(() -> validate(partitioned, DataLakeFormat.PAIMON))
                 .isInstanceOf(InvalidConfigException.class)
-                .hasMessage(
-                        "'table.datalake.deletion-vectors.enabled' is only supported for the "
-                                + "iceberg lake format, but the table uses paimon.");
+                .hasMessageContaining("non-partitioned");
         assertThatThrownBy(() -> validate(deletionVectorTable(false), DataLakeFormat.ICEBERG))
                 .isInstanceOf(InvalidConfigException.class)
                 .hasMessage(
                         "'table.datalake.deletion-vectors.enabled' requires "
                                 + "'table.datalake.enabled' to be set to true.");
-        // historical partitions require Paimon, so they never combine with deletion vectors
         TableDescriptor historical =
                 TableDescriptor.builder(table)
                         .property(ConfigOptions.TABLE_DATALAKE_HISTORICAL_PARTITION_ENABLED, true)

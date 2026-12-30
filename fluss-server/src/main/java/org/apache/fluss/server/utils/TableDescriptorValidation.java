@@ -323,17 +323,21 @@ public class TableDescriptorValidation {
                             ConfigOptions.TABLE_DATALAKE_ENABLED.key()));
         }
 
-        // only the Iceberg integration commits deletes with the data
         DataLakeFormat lakeFormat =
                 tableConf
                         .getOptional(ConfigOptions.TABLE_DATALAKE_FORMAT)
                         .orElse(clusterDataLakeFormat);
-        if (lakeFormat != null && lakeFormat != DataLakeFormat.ICEBERG) {
+        if (lakeFormat == DataLakeFormat.PAIMON && tableDescriptor.isPartitioned()) {
+            throw new InvalidConfigException(
+                    "The Paimon deletion vector benchmark only supports non-partitioned tables.");
+        }
+        if (lakeFormat != null
+                && lakeFormat != DataLakeFormat.ICEBERG
+                && lakeFormat != DataLakeFormat.PAIMON) {
             throw new InvalidConfigException(
                     String.format(
-                            "'%s' is only supported for the %s lake format, but the table uses %s.",
+                            "'%s' is not supported for the %s lake format.",
                             ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED.key(),
-                            DataLakeFormat.ICEBERG,
                             lakeFormat));
         }
 
@@ -346,8 +350,10 @@ public class TableDescriptorValidation {
                             ConfigOptions.TABLE_KV_TTL.key()));
         }
 
-        throw new InvalidTableException(
-                "Creating tables with deletion vectors is not supported yet.");
+        if (lakeFormat != DataLakeFormat.PAIMON) {
+            throw new InvalidTableException(
+                    "Creating tables with deletion vectors is not supported yet.");
+        }
     }
 
     public static void validateAlterTableProperties(

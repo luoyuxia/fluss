@@ -31,9 +31,12 @@ import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TableDescriptor;
+import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.server.replica.Replica;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
+import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.types.DataTypes;
 
 import org.apache.paimon.CoreOptions;
@@ -1443,6 +1446,49 @@ class LakeEnabledTableCreateITCase {
                         BUCKET_COLUMN_NAME,
                         OFFSET_COLUMN_NAME,
                         TIMESTAMP_COLUMN_NAME);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testCreateBucketedPaimonDvTable(boolean flussDeletionVectors) throws Exception {
+        TablePath path = new TestTableNames().tablePath(DATABASE, "bucketed_dv");
+        TableDescriptor.Builder builder =
+                TableDescriptor.builder()
+                        .schema(
+                                Schema.newBuilder()
+                                        .column("tenant", DataTypes.INT())
+                                        .column("id", DataTypes.BIGINT())
+                                        .column("payload", DataTypes.STRING())
+                                        .primaryKey("tenant", "id")
+                                        .build())
+                        .distributedBy(BUCKET_NUM, "tenant")
+                        .property(ConfigOptions.TABLE_DATALAKE_ENABLED, true);
+        if (flussDeletionVectors) {
+            builder.property(ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED, true);
+        } else {
+            builder.customProperty("paimon.deletion-vectors.enabled", "true");
+        }
+        admin.createTable(path, builder.build(), false).get();
+
+        TableInfo fluss = admin.getTableInfo(path).get();
+        assertThat(fluss.getPrimaryKeys()).containsExactly("tenant", "id");
+        Table lake = paimonCatalog.getTable(Identifier.create(DATABASE, path.getTableName()));
+        assertThat(lake.rowType().getFieldNames()).containsExactly("tenant", "id", "payload");
+        assertThat(lake.options())
+                .containsEntry(CoreOptions.BUCKET.key(), String.valueOf(fluss.getNumBuckets()))
+                .containsEntry(CoreOptions.BUCKET_KEY.key(), "tenant")
+                .containsEntry(CoreOptions.DELETION_VECTORS_ENABLED.key(), "true");
+        if (flussDeletionVectors) {
+            assertThat(fluss.getTableConfig().getKvValueLayoutVersion())
+                    .contains(KvValueLayout.TAGGED.version());
+            assertThat(lake.primaryKeys()).isEmpty();
+            assertThat(lake.options())
+                    .containsEntry(CoreOptions.FILE_FORMAT.key(), "parquet")
+                    .doesNotContainKey(CoreOptions.CHANGELOG_PRODUCER.key());
+        } else {
+            assertThat(lake.primaryKeys()).containsExactly("tenant", "id");
+            assertThat(lake.options()).containsEntry(CoreOptions.CHANGELOG_PRODUCER.key(), "input");
+        }
     }
 
     @Test
