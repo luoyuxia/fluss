@@ -25,6 +25,7 @@ import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.record.bytesview.BytesView;
 import org.apache.fluss.record.bytesview.MultiBytesView;
 import org.apache.fluss.row.BinaryRow;
+import org.apache.fluss.row.arrow.ArrowWriter;
 import org.apache.fluss.row.compacted.CompactedRow;
 import org.apache.fluss.row.indexed.IndexedRow;
 import org.apache.fluss.utils.crc.Crc32C;
@@ -62,6 +63,7 @@ public class KvRecordBatchBuilder implements AutoCloseable {
     private final KvFormat kvFormat;
     private final boolean hasMutationType;
     private boolean aborted = false;
+    private boolean arrowBatch;
 
     private KvRecordBatchBuilder(
             int schemaId,
@@ -250,7 +252,27 @@ public class KvRecordBatchBuilder implements AutoCloseable {
         outputView.writeUnsignedInt(crc);
     }
 
+    /** Serializes one full-row upsert IPC batch into an otherwise empty KV envelope. */
+    @Internal
+    public void writeArrowBatch(ArrowWriter writer) throws IOException {
+        checkArgument(
+                !aborted
+                        && !isClosed
+                        && currentRecordNumber == 0
+                        && !hasMutationType
+                        && writer.getRecordsCount() > 0,
+                "Expected a fresh KV batch and non-empty Arrow data.");
+        currentRecordNumber = writer.getRecordsCount();
+        int reserved = ArrowUpsertBatch.reservedBytes(currentRecordNumber);
+        pagedOutputView.write(new byte[reserved]);
+        sizeInBytes += reserved + writer.serializeToOutputView(pagedOutputView);
+        arrowBatch = true;
+    }
+
     private byte computeAttributes() {
+        if (arrowBatch) {
+            return DefaultKvRecordBatch.ARROW_UPSERT_FLAG;
+        }
         return hasMutationType ? DefaultKvRecordBatch.HAS_MUTATION_TYPE_FLAG : 0;
     }
 

@@ -17,6 +17,7 @@
 
 package org.apache.fluss.lake.writer;
 
+import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.PublicEvolving;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.metadata.TableBucket;
@@ -24,6 +25,8 @@ import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 
 import javax.annotation.Nullable;
+
+import java.io.IOException;
 
 /**
  * The WriterInitContext interface provides the context needed to create a LakeWriter. It includes
@@ -121,6 +124,15 @@ public interface WriterInitContext {
      * @return the base snapshot id, or -1
      */
     default long baseSnapshotId() {
+        return -1L;
+    }
+
+    /**
+     * Reserves consecutive position index file IDs for this split. Returns the first ID, or -1 when
+     * the committer assigns IDs. A zero count checks support without allocating IDs.
+     */
+    @Internal
+    default long reserveFileIds(int count) throws IOException {
         return -1L;
     }
 

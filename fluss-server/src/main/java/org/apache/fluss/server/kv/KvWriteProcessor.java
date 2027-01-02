@@ -32,13 +32,17 @@ import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.record.ArrowUpsertBatch;
 import org.apache.fluss.record.BinaryValue;
 import org.apache.fluss.record.ChangeType;
+import org.apache.fluss.record.DefaultKvRecordBatch;
 import org.apache.fluss.record.KvRecord;
 import org.apache.fluss.record.KvRecordBatch;
 import org.apache.fluss.record.KvRecordReadContext;
+import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.record.MutationType;
 import org.apache.fluss.row.BinaryRow;
+import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.PaddingRow;
 import org.apache.fluss.row.arrow.ArrowWriterProvider;
 import org.apache.fluss.row.encode.KvKeyLayout;
@@ -129,6 +133,7 @@ public final class KvWriteProcessor {
     @Nullable private final SystemKvCodec systemCodec;
     private final KvValueLayout valueLayout;
     private final boolean deletionVectors;
+    @Nullable private final OffsetOnlyKv offsetOnlyKv;
 
     /** Creates a KV write processor. */
     public KvWriteProcessor(
@@ -150,7 +155,9 @@ public final class KvWriteProcessor {
             boolean skipUnchangedUpsert,
             KvKeyLayout keyLayout,
             KvValueLayout valueLayout,
-            boolean deletionVectors) {
+            boolean deletionVectors,
+            @Nullable OffsetOnlyKv offsetOnlyKv) {
+        this.offsetOnlyKv = offsetOnlyKv;
         this.systemCodec =
                 keyLayout == KvKeyLayout.NAMESPACED ? new SystemKvCodec(valueLayout) : null;
         this.valueLayout = valueLayout;
@@ -193,11 +200,36 @@ public final class KvWriteProcessor {
                         ? null
                         : checkNotNull(systemCodec, "System records require NAMESPACED layout");
         WriteContext writeContext = createWriteContext(kvRecords, targetColumns, mergeMode);
+        if (offsetOnlyKv != null) {
+            checkArgument(
+                    kvRecords.schemaId() == offsetOnlyKv.schemaId()
+                            && writeContext.latestSchemaId == offsetOnlyKv.schemaId(),
+                    "Offset-only benchmark requires a fixed schema.");
+            checkArgument(
+                    canSkipOldValueLookup(writeContext.rowMerger, writeContext.autoIncrementUpdater)
+                            && !skipUnchangedUpsert
+                            && targetColumns == null,
+                    "Offset-only KV requires full-row WAL upserts without a previous value.");
+        }
         RowType walRowType =
                 systemCodec != null
                         ? SystemKvCodec.walSchema(writeContext.latestSchema).getRowType()
                         : writeContext.latestSchema.getRowType();
-        WalBuilder walBuilder = createWalBuilder(writeContext.latestSchemaId, walRowType);
+        boolean arrowUpserts =
+                kvRecords instanceof DefaultKvRecordBatch
+                        && ((DefaultKvRecordBatch) kvRecords).isArrowUpsert();
+        if (arrowUpserts) {
+            checkArgument(
+                    offsetOnlyKv != null
+                            && logFormat == LogFormat.ARROW
+                            && mergeMode == MergeMode.DEFAULT
+                            && systemRecords.isEmpty()
+                            && originalPartitionName == null
+                            && historicalValueLookup == null,
+                    "Arrow upserts require a plain offset-only Arrow WAL table.");
+        }
+        WalBuilder walBuilder =
+                arrowUpserts ? null : createWalBuilder(writeContext.latestSchemaId, walRowType);
         // we only support ADD COLUMN LAST, so the BinaryRow after RowMerger is
         // only has fewer ending columns than latest schema, so we pad nulls to
         // the end of the BinaryRow to get the latest schema row.
@@ -206,6 +238,19 @@ public final class KvWriteProcessor {
         long logEndOffsetOfPrevBatch = logTablet.localLogEndOffset();
 
         try {
+            if (arrowUpserts) {
+                try (ArrowUpsertBatch arrow =
+                        new ArrowUpsertBatch((DefaultKvRecordBatch) kvRecords)) {
+                    MemoryLogRecords wal =
+                            checkNotNull(offsetOnlyKv)
+                                    .processArrowUpserts(
+                                            arrow,
+                                            schemaGetter,
+                                            stateAccessor,
+                                            logEndOffsetOfPrevBatch);
+                    return appendWal(wal, stateAccessor, logEndOffsetOfPrevBatch);
+                }
+            }
             walBuilder.setWriterState(kvRecords.writerId(), kvRecords.batchSequence());
             if (rowTtlTimestampProvider != null) {
                 rowTtlTimestampProvider.prepareForBatch(clock.milliseconds());
@@ -241,14 +286,7 @@ public final class KvWriteProcessor {
             // put a batch into file with recordCount 0 and offset plus 1L, it will
             // update the batchSequence corresponding to the writerId and also increment
             // the CDC log offset by 1.
-            LogAppendInfo logAppendInfo = logTablet.appendAsLeader(walBuilder.build());
-
-            // if the batch is duplicated, we should truncate the state pre-write
-            // buffer already written.
-            if (logAppendInfo.duplicated()) {
-                stateAccessor.truncateTo(logEndOffsetOfPrevBatch, TruncateReason.DUPLICATED);
-            }
-            return logAppendInfo;
+            return appendWal(walBuilder.build(), stateAccessor, logEndOffsetOfPrevBatch);
         } catch (Throwable t) {
             if (t instanceof InvalidKvMutationException
                     && kvRecords.hasMutationType()
@@ -280,8 +318,20 @@ public final class KvWriteProcessor {
             throw t;
         } finally {
             // deallocate the memory and arrow writer used by the wal builder
-            walBuilder.deallocate();
+            if (walBuilder != null) {
+                walBuilder.deallocate();
+            }
         }
+    }
+
+    private LogAppendInfo appendWal(
+            MemoryLogRecords wal, KvStateAccessor stateAccessor, long firstOffset)
+            throws Exception {
+        LogAppendInfo info = logTablet.appendAsLeader(wal);
+        if (info.duplicated()) {
+            stateAccessor.truncateTo(firstOffset, TruncateReason.DUPLICATED);
+        }
+        return info;
     }
 
     List<SystemKvCodec.EncodedSystemRecord> encodeSystemRecords(List<KvSystemRecord> records) {
@@ -439,6 +489,10 @@ public final class KvWriteProcessor {
                                     historicalValueLookup);
                     break;
                 case RETRACT:
+                    if (offsetOnlyKv != null) {
+                        throw new InvalidKvMutationException(
+                                "Offset-only KV does not support retractions.");
+                    }
                     if (value == null) {
                         throw new InvalidKvMutationException(
                                 "RETRACT record must carry a non-null row value.");
@@ -523,6 +577,17 @@ public final class KvWriteProcessor {
         if (shouldIgnoreDeletion(currentMerger)) {
             return logOffset;
         }
+        if (offsetOnlyKv != null) {
+            long previous = offsetOnlyKv.lookupVersionOffset(key);
+            if (previous == KvPreWriteBuffer.NO_SUPERSEDED_VERSION) {
+                return logOffset;
+            }
+            KvRecordBatch.ReadContext context =
+                    KvRecordReadContext.createReadContext(kvFormat, schemaGetter);
+            walBuilder.append(ChangeType.DELETE, offsetOnlyKv.deleteRow(key, context));
+            stateAccessor.delete(key, logOffset, previous);
+            return logOffset + 1;
+        }
 
         PreviousValue previous =
                 getPreviousValue(key, primaryKey, stateAccessor, historicalValueLookup);
@@ -575,7 +640,10 @@ public final class KvWriteProcessor {
         if (canSkipOldValueLookup(currentMerger, autoIncrementUpdater)) {
             PreviousValue previousVersion = null;
             if (deletionVectors) {
-                long versionOffset = stateAccessor.lookupVersionOffset(key, valueLayout);
+                long versionOffset =
+                        offsetOnlyKv == null
+                                ? stateAccessor.lookupVersionOffset(key, valueLayout)
+                                : offsetOnlyKv.lookupVersionOffset(key);
                 if (versionOffset == KvPreWriteBuffer.NO_SUPERSEDED_VERSION) {
                     // logged as an insert, so that a rebuild doesn't look for a superseded version
                     return applyInsert(
@@ -648,9 +716,16 @@ public final class KvWriteProcessor {
             KvStateAccessor stateAccessor)
             throws Exception {
         BinaryValue newValue = autoIncrementUpdater.updateAutoIncrementColumns(currentValue);
-        walBuilder.append(ChangeType.INSERT, latestSchemaRow.replaceRow(newValue.row));
+        walBuilder.append(ChangeType.INSERT, walRow(newValue, latestSchemaRow));
         stateAccessor.insert(key, stateValueEncoder.encodeValue(newValue, logOffset), logOffset);
         return logOffset + 1;
+    }
+
+    private InternalRow walRow(BinaryValue value, PaddingRow latestSchemaRow) {
+        // Keep the compacted bytes when no trailing columns need padding.
+        return offsetOnlyKv != null && value.row.getFieldCount() == latestSchemaRow.getFieldCount()
+                ? value.row
+                : latestSchemaRow.replaceRow(value.row);
     }
 
     private long applyUpdate(
@@ -665,7 +740,7 @@ public final class KvWriteProcessor {
         long supersededVersionOffset =
                 previous == null ? KvPreWriteBuffer.NO_SUPERSEDED_VERSION : previous.versionOffset;
         if (changelogImage == ChangelogImage.WAL) {
-            walBuilder.append(ChangeType.UPDATE_AFTER, latestSchemaRow.replaceRow(newValue.row));
+            walBuilder.append(ChangeType.UPDATE_AFTER, walRow(newValue, latestSchemaRow));
             stateAccessor.update(
                     key,
                     stateValueEncoder.encodeValue(newValue, logOffset),

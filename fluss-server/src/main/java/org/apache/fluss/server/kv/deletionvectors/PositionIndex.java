@@ -17,11 +17,13 @@
 
 package org.apache.fluss.server.kv.deletionvectors;
 
+import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.lake.deletionvectors.FilePos;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.LocalBucketCheckpoint;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.LocalBucketDelta;
 import org.apache.fluss.rocksdb.RocksIteratorWrapper;
 import org.apache.fluss.server.utils.ResourceGuard;
+import org.apache.fluss.utils.ByteArrayWrapper;
 
 import io.github.fluss_contrib.rocksdb.Cache;
 import io.github.fluss_contrib.rocksdb.EnvOptions;
@@ -62,6 +64,10 @@ final class PositionIndex implements Closeable {
 
     private final RocksDBInstance rocksDB;
     private final Map<Long, String> dataFileNamesById = new HashMap<>();
+    // Offset-only writes check the lake before the DV task sees the same key. Keep at most
+    // one batch, even when a write rolls back or the task falls behind.
+    private final Map<ByteArrayWrapper, byte[]> pendingPositions = new HashMap<>();
+    private long reusedPositions;
     // a close waits for a running checkpoint
     private final ResourceGuard guard = new ResourceGuard();
 
@@ -134,6 +140,8 @@ final class PositionIndex implements Closeable {
     }
 
     private void updateDataFileNames(List<LocalBucketDelta> deltas) {
+        // Compaction can move a row without changing the key or its version.
+        pendingPositions.clear();
         for (LocalBucketDelta delta : deltas) {
             if (!delta.getRemovedFiles().isEmpty()) {
                 dataFileNamesById.values().removeAll(new HashSet<>(delta.getRemovedFiles()));
@@ -150,6 +158,23 @@ final class PositionIndex implements Closeable {
 
     private static long sizeOf(List<String> files) {
         return files.stream().mapToLong(file -> new File(file).length()).sum();
+    }
+
+    boolean containsKey(byte[] key) throws IOException {
+        try {
+            byte[] position = rocksDB.db().get(key);
+            if (position != null && pendingPositions.size() < PendingDeletes.BATCH_SIZE) {
+                pendingPositions.put(new ByteArrayWrapper(key.clone()), position);
+            }
+            return position != null;
+        } catch (RocksDBException e) {
+            throw new IOException("Failed to check the lake position of a key", e);
+        }
+    }
+
+    @VisibleForTesting
+    long reusedPositions() {
+        return reusedPositions;
     }
 
     boolean needsCheckpoint() {
@@ -182,25 +207,43 @@ final class PositionIndex implements Closeable {
         if (keys.isEmpty()) {
             return Collections.emptyMap();
         }
-        List<byte[]> values;
+        Map<String, Roaring64Bitmap> rows = new HashMap<>();
+        List<byte[]> missing = keys;
+        if (!pendingPositions.isEmpty()) {
+            missing = new ArrayList<>();
+            for (byte[] key : keys) {
+                byte[] position = pendingPositions.remove(new ByteArrayWrapper(key));
+                if (position == null) {
+                    missing.add(key);
+                } else {
+                    addRow(rows, position);
+                }
+            }
+            reusedPositions += keys.size() - missing.size();
+        }
+        if (missing.isEmpty()) {
+            return rows;
+        }
         try {
-            values = rocksDB.db().multiGetAsList(keys);
+            for (byte[] value : rocksDB.db().multiGetAsList(missing)) {
+                checkState(value != null, "The position index has no row for a key in the lake.");
+                addRow(rows, value);
+            }
         } catch (RocksDBException e) {
             throw new IOException("Failed to look up row positions", e);
         }
-        Map<String, Roaring64Bitmap> rows = new HashMap<>();
-        for (byte[] value : values) {
-            checkState(value != null, "The position index has no row for a key in the lake.");
-            FilePos position = FilePos.decode(value);
-            String dataFile = dataFileNamesById.get(position.getFileId());
-            checkState(
-                    dataFile != null,
-                    "The position index has no data file with id %s.",
-                    position.getFileId());
-            rows.computeIfAbsent(dataFile, file -> new Roaring64Bitmap())
-                    .addLong(position.getRowPosition());
-        }
         return rows;
+    }
+
+    private void addRow(Map<String, Roaring64Bitmap> rows, byte[] value) {
+        FilePos position = FilePos.decode(value);
+        String dataFile = dataFileNamesById.get(position.getFileId());
+        checkState(
+                dataFile != null,
+                "The position index has no data file with id %s.",
+                position.getFileId());
+        rows.computeIfAbsent(dataFile, file -> new Roaring64Bitmap())
+                .addLong(position.getRowPosition());
     }
 
     @Override

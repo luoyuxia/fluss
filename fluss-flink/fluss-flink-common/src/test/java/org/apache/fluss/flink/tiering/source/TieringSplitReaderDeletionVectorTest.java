@@ -96,7 +96,8 @@ class TieringSplitReaderDeletionVectorTest extends FlinkTestBase {
                                 InternalSourceReaderMetricGroup.mock(
                                         new MetricListener().getMetricGroup())),
                         null,
-                        new TestingValuesLakeStorage());
+                        new TestingValuesLakeStorage(),
+                        null);
     }
 
     @AfterEach

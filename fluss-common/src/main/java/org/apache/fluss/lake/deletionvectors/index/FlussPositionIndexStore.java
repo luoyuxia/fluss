@@ -77,11 +77,22 @@ public final class FlussPositionIndexStore implements PositionIndexStore {
     @Override
     public StagedBucketWriter stageBucket(TableBucket bucket, long baseSnapshotId)
             throws IOException {
+        return stageBucket(bucket, baseSnapshotId, -1L);
+    }
+
+    /**
+     * Stages local file IDs relative to the first ID reserved for this bucket, or leaves them for
+     * the committer to assign when {@code firstFileId} is -1. For reserved IDs, register each file
+     * before writing its positions.
+     */
+    public StagedBucketWriter stageBucket(TableBucket bucket, long baseSnapshotId, long firstFileId)
+            throws IOException {
         long stageId = randomId();
         return new FsStagedBucketWriter(
                 bucket,
                 baseSnapshotId,
                 stageId,
+                firstFileId,
                 createTempDirectory(localTmpDir, "fluss-pkidx-stage-"),
                 layout.stageDir(stageId));
     }

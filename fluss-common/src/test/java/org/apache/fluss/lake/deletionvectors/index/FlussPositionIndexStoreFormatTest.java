@@ -145,7 +145,7 @@ class FlussPositionIndexStoreFormatTest {
                         staged.getBucket(),
                         staged.getBaseSnapshotId(),
                         staged.getStageId(),
-                        2,
+                        3,
                         staged.getSsts(),
                         staged.getFiles(),
                         staged.getRemovedFiles());
@@ -153,7 +153,7 @@ class FlussPositionIndexStoreFormatTest {
         try (IndexDeltaWriter delta = store.newDelta(PositionIndexDeltaBase.EMPTY_LAKE)) {
             assertThatThrownBy(() -> delta.addStagedBucket(newer))
                     .isInstanceOf(IllegalArgumentException.class)
-                    .hasMessage("Unsupported staged position index part version: 2");
+                    .hasMessage("Unsupported staged position index part version: 3");
         }
     }
 

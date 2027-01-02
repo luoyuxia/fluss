@@ -572,6 +572,7 @@ class ClientRpcMessageUtilsTest {
                 mergeMode,
                 false,
                 false,
-                System.currentTimeMillis());
+                System.currentTimeMillis(),
+                null);
     }
 }

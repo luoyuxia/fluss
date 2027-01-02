@@ -20,7 +20,9 @@ package org.apache.fluss.lake.deletionvectors.index;
 
 import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.fs.FsPath;
+import org.apache.fluss.lake.deletionvectors.FilePos;
 import org.apache.fluss.lake.deletionvectors.index.RowPosPartitionManifest.SstFileEntry;
+import org.apache.fluss.memory.MemorySegmentOutputView;
 import org.apache.fluss.shaded.guava32.com.google.common.primitives.UnsignedBytes;
 import org.apache.fluss.utils.FileUtils;
 
@@ -34,6 +36,7 @@ import javax.annotation.Nullable;
 import java.io.Closeable;
 import java.io.File;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
@@ -54,10 +57,19 @@ final class RollingSstWriter implements Closeable {
 
     static final int MAX_ENTRIES_PER_SST = 1_000_000;
 
+    private static final int KEY_BUFFER_BYTES = 16;
+    // Two unsigned varlongs, at most ten bytes each.
+    private static final int POSITION_BUFFER_BYTES = 20;
+
     private final File localDir;
     private final FsPath dir;
     private final int maxEntriesPerSst;
     private final List<SstFileEntry> stored = new ArrayList<>();
+
+    private final MemorySegmentOutputView position =
+            new MemorySegmentOutputView(POSITION_BUFFER_BYTES);
+    @Nullable private ByteBuffer keyBuffer;
+    @Nullable private ByteBuffer valueBuffer;
 
     @Nullable private EnvOptions envOptions;
     @Nullable private Options options;
@@ -77,6 +89,32 @@ final class RollingSstWriter implements Closeable {
         this.localDir = localDir;
         this.dir = dir;
         this.maxEntriesPerSst = maxEntriesPerSst;
+    }
+
+    void putPosition(byte[] key, long fileId, long rowPosition) throws IOException {
+        if (key.length > KEY_BUFFER_BYTES) {
+            put(key, new FilePos(fileId, rowPosition).encode());
+            return;
+        }
+        // RocksDB consumes both buffers during put. Reuse them across calls and file rolls.
+        if (keyBuffer == null) {
+            keyBuffer = ByteBuffer.allocateDirect(KEY_BUFFER_BYTES);
+            valueBuffer = ByteBuffer.allocateDirect(POSITION_BUFFER_BYTES);
+        }
+        keyBuffer.clear();
+        keyBuffer.put(key);
+        keyBuffer.flip();
+        position.setPosition(0);
+        FilePos.encode(fileId, rowPosition, position);
+        valueBuffer.clear();
+        valueBuffer.put(position.getSharedBuffer(), 0, position.getPosition());
+        valueBuffer.flip();
+        try {
+            current(key).put(keyBuffer, valueBuffer);
+        } catch (RocksDBException e) {
+            throw new IOException("Failed to write an index SST in " + localDir, e);
+        }
+        afterWrite(key);
     }
 
     void put(byte[] key, byte[] value) throws IOException {

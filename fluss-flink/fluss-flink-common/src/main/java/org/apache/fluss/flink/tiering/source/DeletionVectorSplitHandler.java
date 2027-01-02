@@ -24,8 +24,11 @@ import org.apache.fluss.client.table.scanner.deletionvectors.DeletionVectorLogFi
 import org.apache.fluss.client.table.scanner.deletionvectors.DeletionVectorUtils;
 import org.apache.fluss.client.table.scanner.deletionvectors.DeletionVectorsMismatchException;
 import org.apache.fluss.client.tiering.TieringLogSplit;
+import org.apache.fluss.lake.batch.ArrowRecordBatch;
 import org.apache.fluss.lake.writer.LakeWriter;
+import org.apache.fluss.lake.writer.SupportsRecordBatchWrite;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.record.ArrowBatchData;
 import org.apache.fluss.record.ChangeType;
 import org.apache.fluss.utils.ExceptionUtils;
 import org.apache.fluss.utils.concurrent.FutureUtils;
@@ -176,9 +179,43 @@ final class DeletionVectorSplitHandler {
      * @throws DeletionVectorsMismatchException if the log deletion vector masks a -U or a -D
      */
     boolean shouldWrite(ScanRecord record) throws DeletionVectorsMismatchException {
-        ChangeType changeType = record.getChangeType();
-        return !checkNotNull(logFilter).isMarkedAsDeleted(record.logOffset(), changeType)
+        return shouldWrite(record.logOffset(), record.getChangeType());
+    }
+
+    private boolean shouldWrite(long offset, ChangeType changeType)
+            throws DeletionVectorsMismatchException {
+        return !checkNotNull(logFilter).isMarkedAsDeleted(offset, changeType)
                 && changeType != ChangeType.UPDATE_BEFORE;
+    }
+
+    /** Keep original log offsets by emitting contiguous runs of visible changes. */
+    void writeArrowBatch(ArrowRecordBatch batch, SupportsRecordBatchWrite writer)
+            throws IOException {
+        ArrowBatchData data = batch.getArrowBatchData();
+        int start = 0;
+        for (int i = 0; i < data.getRecordCount(); i++) {
+            if (!shouldWrite(data.getBaseLogOffset() + i, data.getChangeType(i))) {
+                writeRange(batch, start, i, writer);
+                start = i + 1;
+            }
+        }
+        writeRange(batch, start, data.getRecordCount(), writer);
+    }
+
+    private static void writeRange(
+            ArrowRecordBatch batch, int start, int end, SupportsRecordBatchWrite writer)
+            throws IOException {
+        if (start == end) {
+            return;
+        }
+        ArrowBatchData data = batch.getArrowBatchData();
+        if (start == 0 && end == data.getRecordCount()) {
+            writer.write(batch);
+        } else {
+            try (ArrowRecordBatch slice = new ArrowRecordBatch(data.slice(start, end - start))) {
+                writer.write(slice);
+            }
+        }
     }
 
     /**

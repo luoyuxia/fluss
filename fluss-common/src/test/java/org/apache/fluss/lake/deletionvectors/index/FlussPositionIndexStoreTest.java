@@ -96,6 +96,64 @@ class FlussPositionIndexStoreTest {
     // ------------------------------------------------------------------------------------------
 
     @Test
+    void testPublishReservedIdsOutOfOrder() throws Exception {
+        StagedBucketDelta first;
+        try (StagedBucketWriter writer = store.stageBucket(B0, BASE, 10L)) {
+            // Local file 0 was compacted away before publication.
+            writer.addFile(1, "replacement.parquet");
+            writer.put(bytes("k1"), new FilePos(1, 2));
+            writer.delete(bytes("k2"));
+            first = writer.finish();
+        }
+        StagedBucketDelta second;
+        try (StagedBucketWriter writer = store.stageBucket(B1, BASE, 12L)) {
+            writer.addFile(0, "b.parquet");
+            writer.put(bytes("k3"), new FilePos(0, 3));
+            second = writer.finish();
+        }
+        LakeIndexRegistration registration = writeDelta(BASE, 9, second, first);
+        assertThat(registration.getMaxFileId()).isEqualTo(12L);
+        assertThat(addedFiles(register(registration), B0, B1))
+                .containsOnly(entry(11L, "replacement.parquet"), entry(12L, "b.parquet"));
+        try (LocalBucketDelta data = store.downloadBucket(register(registration), B0, dl())) {
+            Path sst = Paths.get(data.getLocalSsts().get(0));
+            assertThat(Files.readAllBytes(sst))
+                    .isEqualTo(Files.readAllBytes(stageDir(first).resolve("sst_0.sst")));
+            assertThat(readSst(sst)).containsExactly("k1=" + new FilePos(11, 2));
+            assertThat(deletions(sst)).isOne();
+        }
+    }
+
+    @Test
+    void testReservedPositionRequiresARegisteredFile() throws Exception {
+        try (StagedBucketWriter writer = store.stageBucket(B0, BASE, 10L)) {
+            writer.addFile(0, "a.parquet");
+            assertThatThrownBy(() -> writer.put(bytes("k"), new FilePos(1, 0)))
+                    .isInstanceOf(IOException.class)
+                    .hasMessageContaining("has no data file");
+        }
+    }
+
+    @Test
+    void testRejectReservedIdsAlreadyInUse() throws Exception {
+        StagedBucketDelta first;
+        StagedBucketDelta second;
+        try (StagedBucketWriter a = store.stageBucket(B0, BASE, 10L);
+                StagedBucketWriter b = store.stageBucket(B1, BASE, 10L)) {
+            a.addFile(0, "a.parquet");
+            b.addFile(0, "b.parquet");
+            first = a.finish();
+            second = b.finish();
+        }
+        assertThatThrownBy(() -> writeDelta(BASE, 10, first))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("already in use");
+        assertThatThrownBy(() -> writeDelta(BASE, 9, first, second))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("already in use");
+    }
+
+    @Test
     void testStagedPartIsPublishedWithNewFileIds() throws Exception {
         TableBucket bucket = new TableBucket(TABLE_ID, 3L, 2);
         byte[] high = new byte[] {(byte) 0x80, 1}; // sorts after "k*" unsigned, before signed

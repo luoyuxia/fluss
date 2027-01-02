@@ -91,6 +91,41 @@ class RollingSstWriterTest {
     }
 
     @Test
+    void testPositionEncodingAcrossFileRolls() throws Exception {
+        File localDir = Files.createDirectories(tempDir.resolve("local")).toFile();
+        Path remote = tempDir.resolve("remote");
+        byte[][] keys = {
+            bytes("a"), bytes("b123456789abcdef"), bytes("c123456789abcdef0"), bytes("d")
+        };
+        long[] values = {Long.MAX_VALUE, 128, 16384, 0};
+        try (RollingSstWriter writer =
+                new RollingSstWriter(localDir, new FsPath(remote.toUri()), 2)) {
+            for (int i = 0; i < keys.length; i++) {
+                writer.putPosition(keys[i], values[i], values[keys.length - i - 1]);
+            }
+            int row = 0;
+            for (SstFileEntry file : writer.finish()) {
+                try (Options options = new Options();
+                        SstFileReader reader = new SstFileReader(options);
+                        ReadOptions read = new ReadOptions()) {
+                    reader.open(remote.resolve(file.getFileName()).toString());
+                    try (SstFileReaderIterator it = reader.newIterator(read)) {
+                        for (it.seekToFirst(); it.isValid(); it.next()) {
+                            assertThat(it.key()).isEqualTo(keys[row]);
+                            assertThat(it.value())
+                                    .isEqualTo(
+                                            new FilePos(values[row], values[keys.length - row - 1])
+                                                    .encode());
+                            row++;
+                        }
+                    }
+                }
+            }
+            assertThat(row).isEqualTo(keys.length);
+        }
+    }
+
+    @Test
     void testKeysMustAscendWithinAndAcrossSsts() throws Exception {
         File localDir = Files.createDirectories(tempDir.resolve("local")).toFile();
         try (RollingSstWriter writer =

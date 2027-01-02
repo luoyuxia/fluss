@@ -345,6 +345,17 @@ public abstract class CompletedFetch {
                     break;
                 }
 
+                if (batch.getRecordCount() == 0) {
+                    // Empty CDC batches have no IPC payload. Reuse the row reader's length check
+                    // before advancing past the offset, even when the CRC is valid.
+                    try {
+                        batch.records(readContext).close();
+                    } catch (RuntimeException e) {
+                        throw classifyBatchReadFailure(e, batch);
+                    }
+                    nextFetchOffset = Math.max(nextFetchOffset, batch.nextLogOffset());
+                    continue;
+                }
                 pendingBatch = batch;
                 readContext.resolveBatchSchema(batch.schemaId());
                 pendingBatch = null;

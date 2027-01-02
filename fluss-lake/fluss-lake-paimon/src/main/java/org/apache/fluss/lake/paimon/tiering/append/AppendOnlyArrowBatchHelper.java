@@ -32,11 +32,13 @@ import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.apache.paimon.arrow.ArrowBundleRecords;
+import org.apache.paimon.arrow.ArrowUtils;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.sink.TableWriteImpl;
+import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.RowType;
 
 import javax.annotation.Nullable;
@@ -53,7 +55,7 @@ import static org.apache.fluss.utils.Preconditions.checkNotNull;
  * Arrow is not on the classpath. It is lazily loaded only when Arrow batch writing is actually
  * needed.
  */
-class AppendOnlyArrowBatchHelper implements AutoCloseable {
+public class AppendOnlyArrowBatchHelper implements AutoCloseable {
 
     // Fluss and its Arrow schema preserve column-name case, so use exact field matching.
     private static final boolean CASE_SENSITIVE = true;
@@ -101,6 +103,36 @@ class AppendOnlyArrowBatchHelper implements AutoCloseable {
         this.tableRowType = tableRowType;
         this.bucket = bucket;
         this.paimonIncludingSystemColumns = paimonIncludingSystemColumns;
+    }
+
+    /**
+     * Supplies Paimon's Parquet field IDs for matching data columns. The view borrows the batch's
+     * vectors, so the caller must keep the batch open until the bundle has been written.
+     */
+    public static ArrowBundleRecords dataColumns(ArrowBatchData batch, RowType rowType) {
+        VectorSchemaRoot root = batch.getVectorSchemaRoot();
+        List<Field> fields = root.getSchema().getFields();
+        if (fields.size() != rowType.getFieldCount()) {
+            return new ArrowBundleRecords(root, rowType, CASE_SENSITIVE);
+        }
+        List<Field> parquetFields = new ArrayList<>(fields.size());
+        for (int i = 0; i < fields.size(); i++) {
+            DataField column = rowType.getFields().get(i);
+            Field source = fields.get(i);
+            Field target = ArrowUtils.toArrowField(column.name(), column.id(), column.type(), 0);
+            // Do not relabel a different physical layout. Paimon can convert it row by row.
+            if (!source.getName().equals(target.getName())
+                    || !source.getType().equals(target.getType())
+                    || source.isNullable() != target.isNullable()
+                    || !source.getChildren().equals(target.getChildren())
+                    || source.getDictionary() != null) {
+                return new ArrowBundleRecords(root, rowType, CASE_SENSITIVE);
+            }
+            parquetFields.add(target);
+        }
+        VectorSchemaRoot view =
+                new VectorSchemaRoot(parquetFields, root.getFieldVectors(), root.getRowCount());
+        return new ArrowBundleRecords(view, rowType, CASE_SENSITIVE);
     }
 
     /**

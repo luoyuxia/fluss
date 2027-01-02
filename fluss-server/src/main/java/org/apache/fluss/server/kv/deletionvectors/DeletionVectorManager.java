@@ -51,6 +51,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.LongConsumer;
 import java.util.function.LongSupplier;
 
 import static org.apache.fluss.lake.deletionvectors.index.LakeIndexRegistration.EMPTY_LAKE;
@@ -115,6 +116,8 @@ public final class DeletionVectorManager implements Closeable {
     // the end of the log when this leader took over, which reads must reach
     @GuardedBy("this")
     private long readBarrierOffset;
+
+    private volatile LongConsumer snapshotInstalledListener = offset -> {};
 
     private volatile Runnable batchAppliedListener = () -> {};
 
@@ -245,6 +248,17 @@ public final class DeletionVectorManager implements Closeable {
         }
     }
 
+    /** Installs a callback for retiring versions covered by the local position index. */
+    public void setSnapshotInstalledListener(LongConsumer listener) {
+        snapshotInstalledListener = listener;
+    }
+
+    /** Returns whether the installed lake snapshot contains the key. */
+    public synchronized boolean containsInLake(byte[] key) throws IOException {
+        checkState(!closed, "Deletion vectors are closed for %s.", tableBucket);
+        return workingState.readableOffset > 0 && positionIndex.containsKey(key);
+    }
+
     /** Schedules a task that loads the latest lake snapshot, if none is scheduled yet. */
     public void requestLoadLatestSnapshot() {
         if (pendingLoadRequests.getAndIncrement() == 0) {
@@ -275,8 +289,9 @@ public final class DeletionVectorManager implements Closeable {
             // reads remote files, so without the lock
             LoadedSnapshot latest =
                     positionIndexLoader.loadLatestSnapshot(currentSnapshotId, tempDir);
-            if (latest != null) {
-                switchToSnapshot(latest);
+            if (latest != null && switchToSnapshot(latest)) {
+                // Retiring WAL segments can acquire the log lock. Do it outside the DV lock.
+                snapshotInstalledListener.accept(latest.readableOffset);
             }
         } finally {
             FileUtils.deleteDirectoryQuietly(tempDir);
@@ -284,9 +299,9 @@ public final class DeletionVectorManager implements Closeable {
     }
 
     /** Moves to a later lake snapshot and builds the deletion vectors again for it. */
-    private synchronized void switchToSnapshot(LoadedSnapshot snapshot) throws IOException {
+    private synchronized boolean switchToSnapshot(LoadedSnapshot snapshot) throws IOException {
         if (closed) {
-            return;
+            return false;
         }
         validateSnapshot(snapshot);
         if (snapshot.checkpoint == null) {
@@ -302,6 +317,7 @@ public final class DeletionVectorManager implements Closeable {
         pendingDeletes.cleanupBefore(snapshot.readableOffset);
         requestApplyCommittedDeletes();
         maybeScheduleCheckpoint();
+        return true;
     }
 
     /** ZooKeeper can return an earlier snapshot, whose pending deletes are gone. */

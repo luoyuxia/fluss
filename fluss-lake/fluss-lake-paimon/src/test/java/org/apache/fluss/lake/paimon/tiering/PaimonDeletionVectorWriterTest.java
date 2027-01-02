@@ -293,6 +293,28 @@ class PaimonDeletionVectorWriterTest {
     }
 
     @Test
+    void testReclaimAndCompactNewAppendInOneSnapshot() throws Exception {
+        PaimonWriteResult initial = insertThreeRows();
+        long base = commit(initial, 3);
+        List<DataFileMeta> old = increment(initial).newFiles();
+        info.getProperties().set(ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION, true);
+        info.getCustomProperties().setString(BucketCompactionPlanner.OPTION, "true");
+        try (LakeWriter<PaimonWriteResult> writer = newWriter(base)) {
+            writer.writePositionDeletes(old.get(0).fileName(), LongStream.of(0).iterator());
+            writer.write(record(3, UPDATE_AFTER, 1));
+            PaimonWriteResult result = roundTrip(writer.complete(), base, 4).writeResult();
+            assertThat(result.stagedBucket().getRemovedFiles())
+                    .containsExactlyInAnyOrder(old.get(0).fileName(), old.get(1).fileName());
+            List<DataFileMeta> rewritten = increment(result).newFiles();
+            assertThat(rewritten).extracting(DataFileMeta::rowCount).containsExactly(3L);
+            assertThat(result.stagedBucket().getFiles().values())
+                    .containsExactly(rewritten.get(0).fileName());
+            assertThat(commit(result, 4)).isEqualTo(base + 1);
+        }
+        assertRows("1=3", "2=1", "3=2");
+    }
+
+    @Test
     void testCompactSmallFilesWithoutNewDeletes() throws Exception {
         info.getProperties().set(ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION, true);
         long base = EMPTY_LAKE;
@@ -585,7 +607,8 @@ class PaimonDeletionVectorWriterTest {
         FileStoreTable tracked =
                 new AppendOnlyFileStoreTable(
                         io, table.location(), table.schema(), table.catalogEnvironment());
-        return new PaimonDeletionVectorWriter(catalogProvider.get(), tracked, writerContext(base));
+        return new PaimonDeletionVectorWriter(
+                catalogProvider.get(), tracked, writerContext(base), null);
     }
 
     private TieringWriterInitContext writerContext(long base) {

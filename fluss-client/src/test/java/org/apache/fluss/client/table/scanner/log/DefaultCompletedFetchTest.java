@@ -344,6 +344,26 @@ public class DefaultCompletedFetchTest {
     }
 
     @Test
+    void testArrowPollingAdvancesPastEmptyCdcBatch() throws Exception {
+        MemoryLogRecords empty =
+                createRecordsWithoutBaseLogOffset(
+                        rowType,
+                        DEFAULT_SCHEMA_ID,
+                        0L,
+                        1000L,
+                        LOG_MAGIC_VALUE_V2,
+                        Collections.emptyList(),
+                        LogFormat.ARROW,
+                        false);
+        TableBucket bucket = new TableBucket(DATA2_TABLE_ID, 0);
+        DefaultCompletedFetch fetch =
+                makeCompletedFetch(
+                        bucket, FetchLogResultForBucket.records(bucket, empty, 1L, -1L, -1L), 0L);
+        assertThat(fetch.fetchArrowBatches(100)).isEmpty();
+        assertThat(fetch.nextFetchOffset()).isOne();
+    }
+
+    @Test
     void testDecodeFailureAfterPartOfTheBatchWasReturned() throws Exception {
         byte magic = LOG_MAGIC_VALUE_V0;
         MemoryLogRecords records =

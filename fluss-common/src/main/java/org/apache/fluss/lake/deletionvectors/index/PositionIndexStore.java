@@ -137,7 +137,7 @@ public interface PositionIndexStore {
 
     /**
      * Writes a staged bucket part. Its positions use the writer's own file ids, which {@link
-     * #addFile} maps to data files, and which the delta renumbers when it publishes the part.
+     * #addFile} maps to data files. Table-wide IDs can be assigned at staging or publication.
      */
     interface StagedBucketWriter extends Closeable {
 
@@ -265,8 +265,8 @@ public interface PositionIndexStore {
 
         /**
          * Publishes a staged part as its bucket's part of the delta, with its data files numbered
-         * above the largest file id so far. It can be called concurrently for different buckets.
-         * The staged part is kept, so another delta can publish it too.
+         * above the largest file id in the base snapshot. It can be called concurrently for
+         * different buckets. The staged part is kept, so another delta can publish it too.
          */
         void addStagedBucket(StagedBucketDelta staged) throws IOException;
 

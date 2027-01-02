@@ -643,7 +643,8 @@ class TieringSplitReaderTest extends FlinkTestBase {
                 TieringSplitReader.DEFAULT_POLL_TIMEOUT,
                 tieringMetrics,
                 null,
-                new TestingValuesLakeStorage());
+                new TestingValuesLakeStorage(),
+                null);
     }
 
     private void verifyTieringRows(

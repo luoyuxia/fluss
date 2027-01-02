@@ -21,6 +21,7 @@ import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.client.Connection;
 import org.apache.fluss.client.tiering.TableBucketWriteResult;
 import org.apache.fluss.flink.adapter.SingleThreadMultiplexSourceReaderBaseAdapter;
+import org.apache.fluss.flink.tiering.event.FileIdRequest;
 import org.apache.fluss.flink.tiering.event.TieringReachMaxDurationEvent;
 import org.apache.fluss.flink.tiering.source.metrics.TieringMetrics;
 import org.apache.fluss.flink.tiering.source.split.FlinkTieringSplit;
@@ -53,6 +54,7 @@ public final class TieringSourceReader<WriteResult>
     private static final Logger LOG = LoggerFactory.getLogger(TieringSourceReader.class);
 
     private final Connection connection;
+    private final FileIdRequester fileIds;
 
     TieringSourceReader(
             FutureCompletingBlockingQueue<RecordsWithSplitIds<TableBucketWriteResult<WriteResult>>>
@@ -63,7 +65,8 @@ public final class TieringSourceReader<WriteResult>
             LakeStorage lakeStorage,
             TieringMetrics tieringMetrics,
             Duration pollTimeout,
-            String[] ioTmpDirs) {
+            String[] ioTmpDirs,
+            FileIdRequester fileIds) {
         super(
                 elementsQueue,
                 createFetcherManager(
@@ -74,11 +77,13 @@ public final class TieringSourceReader<WriteResult>
                         lakeStorage,
                         tieringMetrics,
                         pollTimeout,
-                        ioTmpDirs),
+                        ioTmpDirs,
+                        fileIds),
                 new TableBucketWriteResultEmitter<>(),
                 context.getConfiguration(),
                 context);
         this.connection = connection;
+        this.fileIds = fileIds;
     }
 
     private static <WriteResult> TieringSourceFetcherManager<WriteResult> createFetcherManager(
@@ -90,7 +95,8 @@ public final class TieringSourceReader<WriteResult>
             LakeStorage lakeStorage,
             TieringMetrics tieringMetrics,
             Duration pollTimeout,
-            String[] ioTmpDirs) {
+            String[] ioTmpDirs,
+            FileIdRequester fileIds) {
         ClassLoader userClassLoader = context.getUserCodeClassLoader().asClassLoader();
         return new TieringSourceFetcherManager<>(
                 elementsQueue,
@@ -102,7 +108,8 @@ public final class TieringSourceReader<WriteResult>
                                 pollTimeout,
                                 tieringMetrics,
                                 ioTmpDirs,
-                                lakeStorage),
+                                lakeStorage,
+                                fileIds),
                 context.getConfiguration(),
                 (ignore) -> {});
     }
@@ -138,7 +145,9 @@ public final class TieringSourceReader<WriteResult>
 
     @Override
     public void handleSourceEvents(SourceEvent sourceEvent) {
-        if (sourceEvent instanceof TieringReachMaxDurationEvent) {
+        if (sourceEvent instanceof FileIdRequest.Response) {
+            fileIds.complete((FileIdRequest.Response) sourceEvent);
+        } else if (sourceEvent instanceof TieringReachMaxDurationEvent) {
             TieringReachMaxDurationEvent reachMaxDurationEvent =
                     (TieringReachMaxDurationEvent) sourceEvent;
             long tableId = reachMaxDurationEvent.getTableId();
@@ -150,6 +159,7 @@ public final class TieringSourceReader<WriteResult>
 
     @Override
     public void close() throws Exception {
+        fileIds.close();
         super.close();
         connection.close();
     }

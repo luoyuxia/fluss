@@ -21,11 +21,14 @@ import org.apache.fluss.client.table.BucketCalculator;
 import org.apache.fluss.client.write.WriteFormat;
 import org.apache.fluss.client.write.WriteRecord;
 import org.apache.fluss.client.write.WriterClient;
+import org.apache.fluss.metadata.ChangelogImage;
 import org.apache.fluss.metadata.KvFormat;
+import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.MergeEngineType;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.record.ArrowUpsertBatch;
 import org.apache.fluss.record.MutationType;
 import org.apache.fluss.row.BinaryRow;
 import org.apache.fluss.row.InternalRow;
@@ -53,6 +56,7 @@ class UpsertWriterImpl extends AbstractTableWriter implements UpsertWriter {
     private final @Nullable int[] targetColumns;
     private final BucketCalculator bucketCalculator;
 
+    private final boolean arrowUpserts;
     private final KvFormat kvFormat;
     private final WriteFormat writeFormat;
     private final RowEncoder rowEncoder;
@@ -89,6 +93,22 @@ class UpsertWriterImpl extends AbstractTableWriter implements UpsertWriter {
 
         this.kvFormat = tableInfo.getTableConfig().getKvFormat();
         this.writeFormat = WriteFormat.fromKvFormat(this.kvFormat);
+        this.arrowUpserts =
+                targetColumns == null
+                        && mergeMode == MergeMode.DEFAULT
+                        && kvFormat == KvFormat.COMPACTED
+                        && tableInfo.getTableConfig().getLogFormat() == LogFormat.ARROW
+                        && tableInfo.getTableConfig().getChangelogImage() == ChangelogImage.WAL
+                        && Boolean.parseBoolean(
+                                tableInfo
+                                        .getCustomProperties()
+                                        .toMap()
+                                        .get(ArrowUpsertBatch.OFFSET_ONLY_OPTION))
+                        && Boolean.parseBoolean(
+                                tableInfo
+                                        .getCustomProperties()
+                                        .toMap()
+                                        .get(ArrowUpsertBatch.OPTION));
         this.rowEncoder = RowEncoder.create(kvFormat, rowType);
         this.fieldGetters = InternalRow.createFieldGetters(rowType);
 
@@ -189,6 +209,12 @@ class UpsertWriterImpl extends AbstractTableWriter implements UpsertWriter {
         checkFieldCount(row);
         byte[] key = primaryKeyEncoder.encodeKey(row);
         byte[] bucketKey = bucketCalculator.encodeKey(row, key);
+        if (arrowUpserts) {
+            return sendWithResult(
+                    WriteRecord.forArrowUpsert(
+                            tableInfo, getPhysicalPath(row), row, key, bucketKey),
+                    UpsertResult::new);
+        }
         BinaryRow encodedRow = encodeRow(row);
         WriteRecord record =
                 emitMutationType

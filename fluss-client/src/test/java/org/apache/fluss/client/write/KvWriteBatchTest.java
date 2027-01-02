@@ -234,7 +234,8 @@ class KvWriteBatchTest {
                 MergeMode.DEFAULT,
                 false,
                 false,
-                System.currentTimeMillis());
+                System.currentTimeMillis(),
+                null);
     }
 
     private WriteCallback newWriteCallback() {
@@ -333,7 +334,8 @@ class KvWriteBatchTest {
                 mergeMode,
                 false,
                 false,
-                System.currentTimeMillis());
+                System.currentTimeMillis(),
+                null);
     }
 
     private WriteRecord createWriteRecordWithMergeMode(MergeMode mergeMode) {

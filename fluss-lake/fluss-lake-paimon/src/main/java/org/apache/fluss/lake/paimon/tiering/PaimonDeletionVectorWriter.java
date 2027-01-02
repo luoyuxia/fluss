@@ -19,15 +19,20 @@ package org.apache.fluss.lake.paimon.tiering;
 
 import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.exception.TableNoLongerTierableException;
+import org.apache.fluss.lake.batch.ArrowRecordBatch;
+import org.apache.fluss.lake.batch.RecordBatch;
 import org.apache.fluss.lake.deletionvectors.index.FlussPositionIndexStore;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexBuffer;
-import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.StagedBucketDelta;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.StagedBucketWriter;
+import org.apache.fluss.lake.paimon.tiering.append.AppendOnlyArrowBatchHelper;
 import org.apache.fluss.lake.paimon.utils.PaimonRowAsFlussRow;
 import org.apache.fluss.lake.writer.LakeWriter;
+import org.apache.fluss.lake.writer.SupportsRecordBatchWrite;
 import org.apache.fluss.lake.writer.WriterInitContext;
 import org.apache.fluss.metadata.TableInfo;
+import org.apache.fluss.record.ArrowBatchData;
+import org.apache.fluss.record.ChangeType;
 import org.apache.fluss.record.LogRecord;
 import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.utils.IOUtils;
@@ -36,6 +41,7 @@ import org.apache.paimon.AppendOnlyFileStore;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.append.BucketedAppendCompactManager;
+import org.apache.paimon.arrow.ArrowBundleRecords;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.compact.CompactResult;
 import org.apache.paimon.data.BinaryRow;
@@ -85,16 +91,18 @@ import static org.apache.fluss.utils.Preconditions.checkState;
 import static org.apache.paimon.deletionvectors.DeletionVectorsIndexFile.DELETION_VECTORS_INDEX;
 
 /** Appends the live rows of one Fluss bucket and stages their physical positions. */
-final class PaimonDeletionVectorWriter implements LakeWriter<PaimonWriteResult> {
+final class PaimonDeletionVectorWriter
+        implements LakeWriter<PaimonWriteResult>, SupportsRecordBatchWrite {
 
     private final Catalog catalog;
     private final FileStoreTable table;
     private final WriterInitContext context;
     private final int bucket;
     private final boolean autoCompact;
+    @Nullable private final BucketCompactionPlanner planner;
     private final KeyEncoder encoder;
     private final FlussRecordAsPaimonRow row;
-    private final PositionIndexStore store;
+    private final FlussPositionIndexStore store;
     private final PositionIndexBuffer index;
 
     private final Map<String, Long> maxDeletedPositions = new HashMap<>();
@@ -108,7 +116,10 @@ final class PaimonDeletionVectorWriter implements LakeWriter<PaimonWriteResult> 
     private boolean closed;
 
     static PaimonDeletionVectorWriter open(
-            PaimonCatalogProvider provider, WriterInitContext context) throws IOException {
+            PaimonCatalogProvider provider,
+            WriterInitContext context,
+            @Nullable BucketCompactionPlanner planner)
+            throws IOException {
         Catalog catalog = provider.get();
         try {
             TableInfo info = context.tableInfo();
@@ -120,7 +131,7 @@ final class PaimonDeletionVectorWriter implements LakeWriter<PaimonWriteResult> 
                                             info.getTableConfig()
                                                     .getDataLakeBranch()
                                                     .orElse(null)));
-            return new PaimonDeletionVectorWriter(catalog, table, context);
+            return new PaimonDeletionVectorWriter(catalog, table, context, planner);
         } catch (Catalog.TableNotExistException e) {
             IOUtils.closeQuietly(catalog);
             throw new IOException("Missing Paimon table for " + context.tablePath(), e);
@@ -131,7 +142,12 @@ final class PaimonDeletionVectorWriter implements LakeWriter<PaimonWriteResult> 
     }
 
     @VisibleForTesting
-    PaimonDeletionVectorWriter(Catalog catalog, FileStoreTable table, WriterInitContext context) {
+    PaimonDeletionVectorWriter(
+            Catalog catalog,
+            FileStoreTable table,
+            WriterInitContext context,
+            @Nullable BucketCompactionPlanner planner) {
+        this.planner = planner;
         TableInfo info = context.tableInfo();
         checkArgument(
                 info.hasPrimaryKey()
@@ -252,9 +268,27 @@ final class PaimonDeletionVectorWriter implements LakeWriter<PaimonWriteResult> 
         return restored;
     }
 
+    private long deletedRowCount(String name) {
+        DeletionVector vector =
+                deletes == null ? null : deletes.deletionVectorOf(name).orElse(null);
+        return vector == null ? 0 : vector.getCardinality();
+    }
+
     private CompactResult compact(List<DataFileMeta> appended) throws IOException {
         List<DataFileMeta> restored = restoreFilesForCompaction();
         CoreOptions options = table.coreOptions();
+        if (planner != null) {
+            restored =
+                    planner.plan(
+                            context.tableBucket(),
+                            options,
+                            restored,
+                            appended,
+                            this::deletedRowCount);
+            if (restored.isEmpty()) {
+                return new CompactResult();
+            }
+        }
         // Use the same background executor as Paimon's batch writer.
         ExecutorService executor =
                 Executors.newSingleThreadScheduledExecutor(
@@ -268,11 +302,14 @@ final class PaimonDeletionVectorWriter implements LakeWriter<PaimonWriteResult> 
                         options.compactionMinFileNum(),
                         options.targetFileSize(false),
                         options.compactionFileSize(false),
-                        options.forceRewriteAllFiles(),
+                        planner != null || options.forceRewriteAllFiles(),
                         inputs -> rewriteFiles(inputs, appended),
                         null)) {
-            appended.forEach(manager::addNewFile);
-            manager.triggerCompaction(false);
+            if (planner == null) {
+                appended.forEach(manager::addNewFile);
+            }
+            // Force only the selected subset. The planner already considered fresh appends.
+            manager.triggerCompaction(planner != null);
             // This split has one flush. Paimon clears the task future even on interruption.
             // Join before collecting it so abort can clean up the rewrite and its DV safely.
             executor.shutdown();
@@ -347,23 +384,77 @@ final class PaimonDeletionVectorWriter implements LakeWriter<PaimonWriteResult> 
                 return;
             case INSERT:
             case UPDATE_AFTER:
-                if (dataWriter == null) {
-                    // At most one row is emitted per log offset, so this round's sequence
-                    // numbers start above those of every previous round in this bucket.
-                    dataWriter =
-                            new DataWriter(
-                                    table,
-                                    bucket,
-                                    new LongCounter(record.logOffset()),
-                                    FileSource.APPEND,
-                                    0);
-                }
                 row.setFlussRecord(record);
-                dataWriter.append(
-                        row, encoder.encodeKey(record.getRow()), record.logOffset(), index);
+                appendWriter(record.logOffset())
+                        .append(row, encoder.encodeKey(record.getRow()), record.logOffset(), index);
                 break;
             default:
                 throw new IOException("Unsupported change type " + record.getChangeType());
+        }
+    }
+
+    private DataWriter appendWriter(long firstOffset) {
+        if (dataWriter == null) {
+            // At most one row is emitted per offset. Start above previous rounds in this bucket.
+            dataWriter =
+                    new DataWriter(
+                            table, bucket, new LongCounter(firstOffset), FileSource.APPEND, 0);
+        }
+        return dataWriter;
+    }
+
+    @Override
+    public void write(RecordBatch batch) throws IOException {
+        checkState(!completed && !closed, "Writer already finished.");
+        checkArgument(batch instanceof ArrowRecordBatch, "Expected an Arrow batch.");
+        started = true;
+        writeChanges(((ArrowRecordBatch) batch).getArrowBatchData());
+    }
+
+    private void writeChanges(ArrowBatchData batch) throws IOException {
+        ArrowBundleRecords records = AppendOnlyArrowBatchHelper.dataColumns(batch, table.rowType());
+        PaimonRowAsFlussRow keyRow = new PaimonRowAsFlussRow();
+        long targetRows = table.coreOptions().targetFileRowNum();
+        int start = 0;
+        int i = 0;
+        for (InternalRow change : records) {
+            long offset = batch.getBaseLogOffset() + i;
+            byte[] key = encoder.encodeKey(keyRow.replaceRow(change));
+            ChangeType type = batch.getChangeType(i);
+            if (type == ChangeType.DELETE) {
+                // Tombstones affect the index, but occupy no position in the Parquet file.
+                appendRange(batch, records, start, i);
+                index.add(key, offset, -1, -1);
+                start = i + 1;
+            } else if (type == ChangeType.INSERT || type == ChangeType.UPDATE_AFTER) {
+                DataWriter writer = appendWriter(offset);
+                long position = writer.rowsInCurrentFile() + i - start;
+                index.add(key, offset, writer.currentFileId(), position);
+                // Paimon rolls only after a bundle. Split it at the configured row limit.
+                if (position + 1 == targetRows) {
+                    appendRange(batch, records, start, i + 1);
+                    start = i + 1;
+                }
+            } else {
+                throw new IOException("Unexpected change type in filtered Arrow batch: " + type);
+            }
+            i++;
+        }
+        appendRange(batch, records, start, i);
+    }
+
+    private void appendRange(ArrowBatchData batch, ArrowBundleRecords records, int start, int end)
+            throws IOException {
+        if (start == end) {
+            return;
+        }
+        DataWriter writer = checkNotNull(dataWriter);
+        if (start == 0 && end == batch.getRecordCount()) {
+            writer.writeBundle(records);
+        } else {
+            try (ArrowBatchData slice = batch.slice(start, end - start)) {
+                writer.writeBundle(AppendOnlyArrowBatchHelper.dataColumns(slice, table.rowType()));
+            }
         }
     }
 
@@ -382,9 +473,13 @@ final class PaimonDeletionVectorWriter implements LakeWriter<PaimonWriteResult> 
 
         List<DataFileMeta> files = new ArrayList<>();
         List<DataFileMeta> removed = new ArrayList<>(compacted.before());
+        // Compaction outputs follow the appended files in the buffer. A rewritten input
+        // leaves a gap so that spilled positions can keep their original local IDs.
+        int fileCount = Math.addExact(appended.size(), compacted.after().size());
+        long firstFileId = context.reserveFileIds(fileCount);
         StagedBucketDelta staged;
         try (StagedBucketWriter writer =
-                store.stageBucket(context.tableBucket(), context.baseSnapshotId())) {
+                store.stageBucket(context.tableBucket(), context.baseSnapshotId(), firstFileId)) {
             for (int i = 0; i < appended.size(); i++) {
                 DataFileMeta file = appended.get(i);
                 if (removed.remove(file)) {
@@ -507,11 +602,18 @@ final class PaimonDeletionVectorWriter implements LakeWriter<PaimonWriteResult> 
 
         private void append(InternalRow row, byte[] key, long offset, PositionIndexBuffer index)
                 throws IOException {
-            // Capture the ID before write() can roll to the next file.
-            int fileId = firstFileId + results.size();
-            long position = recordCount() - rowsInClosedFiles;
+            int fileId = currentFileId();
+            long position = rowsInCurrentFile();
             write(row);
             index.add(key, offset, fileId, position);
+        }
+
+        private int currentFileId() {
+            return firstFileId + results.size();
+        }
+
+        private long rowsInCurrentFile() {
+            return recordCount() - rowsInClosedFiles;
         }
 
         @Override

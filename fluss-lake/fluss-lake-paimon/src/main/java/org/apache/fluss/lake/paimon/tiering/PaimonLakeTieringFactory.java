@@ -25,6 +25,8 @@ import org.apache.fluss.lake.writer.LakeTieringFactory;
 import org.apache.fluss.lake.writer.LakeWriter;
 import org.apache.fluss.lake.writer.WriterInitContext;
 
+import javax.annotation.Nullable;
+
 import java.io.IOException;
 
 /** Implementation of {@link LakeTieringFactory} for Paimon . */
@@ -34,6 +36,7 @@ public class PaimonLakeTieringFactory
     private static final long serialVersionUID = 1L;
 
     private final PaimonCatalogProvider paimonCatalogProvider;
+    @Nullable private transient BucketCompactionPlanner planner;
 
     public PaimonLakeTieringFactory(Configuration paimonConfig) {
         this.paimonCatalogProvider = new PaimonCatalogProvider(paimonConfig);
@@ -43,7 +46,18 @@ public class PaimonLakeTieringFactory
     public LakeWriter<PaimonWriteResult> createLakeWriter(WriterInitContext writerInitContext)
             throws IOException {
         if (writerInitContext.tableInfo().getTableConfig().isDeletionVectorsEnabled()) {
-            return PaimonDeletionVectorWriter.open(paimonCatalogProvider, writerInitContext);
+            boolean useBucketPlanner =
+                    Boolean.parseBoolean(
+                            writerInitContext
+                                    .tableInfo()
+                                    .getCustomProperties()
+                                    .toMap()
+                                    .get(BucketCompactionPlanner.OPTION));
+            if (useBucketPlanner && planner == null) {
+                planner = new BucketCompactionPlanner();
+            }
+            return PaimonDeletionVectorWriter.open(
+                    paimonCatalogProvider, writerInitContext, useBucketPlanner ? planner : null);
         }
         return new PaimonLakeWriter(paimonCatalogProvider, writerInitContext);
     }

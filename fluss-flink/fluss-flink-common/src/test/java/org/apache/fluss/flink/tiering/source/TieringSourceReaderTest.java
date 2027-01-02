@@ -129,7 +129,8 @@ class TieringSourceReaderTest extends FlinkTestBase {
                             new TestingValuesLakeStorage(),
                             new TieringMetrics(readerContext.metricGroup()),
                             Duration.ofMillis(500),
-                            new String[0])) {
+                            new String[0],
+                            new FileIdRequester(readerContext::sendSourceEventToCoordinator))) {
 
                 reader.start();
 

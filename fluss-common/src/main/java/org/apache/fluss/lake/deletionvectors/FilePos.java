@@ -19,6 +19,7 @@ package org.apache.fluss.lake.deletionvectors;
 
 import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.memory.MemorySegmentOutputView;
+import org.apache.fluss.memory.OutputView;
 
 import java.io.IOException;
 import java.util.Objects;
@@ -60,9 +61,14 @@ public final class FilePos {
         MemorySegmentOutputView out =
                 new MemorySegmentOutputView(
                         sizeOfUnsignedVarLong(fileId) + sizeOfUnsignedVarLong(rowPosition));
+        encode(fileId, rowPosition, out);
+        return out.getSharedBuffer();
+    }
+
+    /** Encodes a position into a caller-owned buffer. */
+    public static void encode(long fileId, long rowPosition, OutputView out) throws IOException {
         writeUnsignedVarLong(fileId, out);
         writeUnsignedVarLong(rowPosition, out);
-        return out.getSharedBuffer();
     }
 
     /** Decodes a position from the start of {@code bytes}. */

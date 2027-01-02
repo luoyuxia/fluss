@@ -28,6 +28,7 @@ import org.apache.fluss.record.MutationType;
 import org.apache.fluss.record.bytesview.BytesView;
 import org.apache.fluss.row.BinaryRow;
 import org.apache.fluss.row.InternalRow;
+import org.apache.fluss.row.arrow.ArrowWriter;
 import org.apache.fluss.rpc.messages.PutKvRequest;
 import org.apache.fluss.rpc.protocol.MergeMode;
 
@@ -54,7 +55,10 @@ public class KvWriteBatch extends WriteBatch {
     private final @Nullable int[] targetColumns;
     private final MergeMode mergeMode;
     private final boolean hasMutationType;
+    @Nullable private final ArrowWriter arrowWriter;
+    private final long writerEpoch;
 
+    /** Creates a KV batch. Only full-row Arrow upserts borrow a pooled column writer. */
     public KvWriteBatch(
             long tableId,
             int bucketId,
@@ -68,16 +72,19 @@ public class KvWriteBatch extends WriteBatch {
             MergeMode mergeMode,
             boolean isHistoricalPartition,
             boolean hasMutationType,
-            long createdMs) {
+            long createdMs,
+            @Nullable ArrowWriter arrowWriter) {
         super(
                 tableId,
                 bucketId,
                 bucketCount,
                 physicalTablePath,
                 schemaId,
-                WriteFormat.fromKvFormat(kvFormat),
+                arrowWriter == null ? WriteFormat.fromKvFormat(kvFormat) : WriteFormat.ARROW_KV,
                 isHistoricalPartition,
                 createdMs);
+        this.arrowWriter = arrowWriter;
+        this.writerEpoch = arrowWriter == null ? 0 : arrowWriter.getEpoch();
         this.outputView = outputView;
         this.recordsBuilder =
                 KvRecordBatchBuilder.builder(
@@ -121,6 +128,15 @@ public class KvWriteBatch extends WriteBatch {
         byte[] key = writeRecord.getKey();
         checkNotNull(key, "key must be not null for kv record");
         checkNotNull(callback, "write callback must be not null");
+        if (arrowWriter != null) {
+            if (isClosed() || arrowWriter.isFull()) {
+                return false;
+            }
+            arrowWriter.writeRow(checkNotNull(writeRecord.getRow()));
+            callbacks.add(callback);
+            recordCount++;
+            return true;
+        }
         BinaryRow row = checkRow(writeRecord.getRow());
 
         // hasRoomFor() and append() are format-aware: the builder sizes and writes records
@@ -151,6 +167,8 @@ public class KvWriteBatch extends WriteBatch {
 
     @Override
     public BytesView build() {
+        checkArgument(
+                arrowWriter == null || isClosed(), "Close the Arrow KV batch before sending it.");
         try {
             return recordsBuilder.build();
         } catch (IOException e) {
@@ -160,6 +178,16 @@ public class KvWriteBatch extends WriteBatch {
 
     @Override
     public void close() throws Exception {
+        if (arrowWriter != null && !recordsBuilder.isClosed()) {
+            try {
+                recordsBuilder.writeArrowBatch(arrowWriter);
+            } catch (IOException | RuntimeException e) {
+                recordsBuilder.abort();
+                throw e;
+            } finally {
+                arrowWriter.recycle(writerEpoch);
+            }
+        }
         recordsBuilder.close();
         reopened = false;
     }
@@ -171,7 +199,9 @@ public class KvWriteBatch extends WriteBatch {
 
     @Override
     public int estimatedSizeInBytes() {
-        return recordsBuilder.getSizeInBytes();
+        return arrowWriter != null && !isClosed()
+                ? recordsBuilder.getSizeInBytes() + arrowWriter.estimatedSizeInBytes()
+                : recordsBuilder.getSizeInBytes();
     }
 
     @Override
@@ -196,6 +226,9 @@ public class KvWriteBatch extends WriteBatch {
 
     @Override
     public void abortRecordAppends() {
+        if (arrowWriter != null && !isClosed()) {
+            arrowWriter.recycle(writerEpoch);
+        }
         recordsBuilder.abort();
     }
 

@@ -31,43 +31,69 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
+import static org.apache.fluss.lake.deletionvectors.index.IndexLayout.ASSIGNED_FILE_IDS_VERSION;
 import static org.apache.fluss.lake.deletionvectors.index.IndexLayout.STAGED_FORMAT_VERSION;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 
-/**
- * Writes a staged bucket part. Deletes are stored as empty values, which no encoded position is,
- * because publishing reads the staged SSTs back and RocksDB's SST reader skips tombstones.
- */
+/** Writes a staged bucket part with either local or already assigned file IDs. */
 final class FsStagedBucketWriter implements StagedBucketWriter {
     private static final byte[] DELETED = new byte[0];
 
     private final TableBucket bucket;
     private final long baseSnapshotId;
     private final long stageId;
+    private final long firstFileId;
     private final RollingSstWriter ssts;
     private final Map<Long, String> files = new HashMap<>();
     private final List<String> removedFiles = new ArrayList<>();
+    private long lastCheckedFileId = -1L;
 
     FsStagedBucketWriter(
-            TableBucket bucket, long baseSnapshotId, long stageId, File localDir, FsPath dir) {
+            TableBucket bucket,
+            long baseSnapshotId,
+            long stageId,
+            long firstFileId,
+            File localDir,
+            FsPath dir) {
         this.bucket = bucket;
         this.baseSnapshotId = baseSnapshotId;
         this.stageId = stageId;
+        this.firstFileId = firstFileId;
         this.ssts = new RollingSstWriter(localDir, dir);
     }
 
     @Override
     public void put(byte[] key, FilePos pos) throws IOException {
-        ssts.put(key, pos.encode());
+        if (firstFileId >= 0) {
+            long id = Math.addExact(firstFileId, pos.getFileId());
+            // The committer will not iterate this SST. Validate each reference here,
+            // avoiding a map lookup for successive positions in the same file.
+            if (id < firstFileId || (id != lastCheckedFileId && !files.containsKey(id))) {
+                throw new IOException("Position index file ID " + id + " has no data file.");
+            }
+            lastCheckedFileId = id;
+            ssts.putPosition(key, id, pos.getRowPosition());
+        } else {
+            ssts.put(key, pos.encode());
+        }
     }
 
     @Override
     public void delete(byte[] key) throws IOException {
-        ssts.put(key, DELETED);
+        if (firstFileId >= 0) {
+            ssts.delete(key);
+        } else {
+            // The SST iterator used to remap local IDs skips tombstones.
+            ssts.put(key, DELETED);
+        }
     }
 
     @Override
     public void addFile(long fileId, String fileName) {
+        if (firstFileId >= 0) {
+            checkArgument(fileId >= 0, "Negative local file ID %s.", fileId);
+            fileId = Math.addExact(firstFileId, fileId);
+        }
         checkArgument(
                 files.putIfAbsent(fileId, fileName) == null,
                 "File id %s of %s is added twice.",
@@ -86,7 +112,7 @@ final class FsStagedBucketWriter implements StagedBucketWriter {
                 bucket,
                 baseSnapshotId,
                 stageId,
-                STAGED_FORMAT_VERSION,
+                firstFileId >= 0 ? ASSIGNED_FILE_IDS_VERSION : STAGED_FORMAT_VERSION,
                 ssts.finish(),
                 files,
                 removedFiles);

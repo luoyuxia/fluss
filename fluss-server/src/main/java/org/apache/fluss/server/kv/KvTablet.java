@@ -28,6 +28,7 @@ import org.apache.fluss.exception.KvStorageException;
 import org.apache.fluss.exception.StorageBackpressureException;
 import org.apache.fluss.memory.MemorySegmentPool;
 import org.apache.fluss.metadata.ChangelogImage;
+import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.PhysicalTablePath;
@@ -177,6 +178,7 @@ public final class KvTablet {
     private final KvPreWriteBuffer kvPreWriteBuffer;
     private final KvStateAccessor kvStateAccessor;
     private final KvWriteProcessor kvWriteProcessor;
+    @Nullable private final OffsetOnlyKv offsetOnlyKv;
     private final TabletServerMetricGroup serverMetricGroup;
     private final KvFlushScheduler kvFlushScheduler;
     private final boolean closeFlushScheduler;
@@ -258,7 +260,8 @@ public final class KvTablet {
             boolean skipUnchangedUpsert,
             @Nullable KeyExcludedValueCodec projectedValueCodec,
             @Nullable KvVisibilityFilter visibilityFilter,
-            @Nullable DeletionVectorManager deletionVectorManager) {
+            @Nullable DeletionVectorManager deletionVectorManager,
+            @Nullable TableInfo offsetOnlyTable) {
         this.keyLayout = keyLayout;
         this.physicalPath = physicalPath;
         this.tableBucket = tableBucket;
@@ -280,6 +283,20 @@ public final class KvTablet {
                         historicalPartition,
                         keyLayout,
                         visibilityFilter);
+        if (offsetOnlyTable == null) {
+            this.offsetOnlyKv = null;
+        } else {
+            DeletionVectorManager vectors = checkNotNull(deletionVectorManager);
+            this.offsetOnlyKv =
+                    new OffsetOnlyKv(offsetOnlyTable, kvPreWriteBuffer, vectors::containsInLake);
+            vectors.setSnapshotInstalledListener(
+                    offset -> {
+                        offsetOnlyKv.discardBefore(offset);
+                        // No KV snapshot advances WAL retention in this mode. Only installed
+                        // lake snapshots can release a prefix for normal segment cleanup.
+                        logTablet.updateMinRetainOffset(offset);
+                    });
+        }
         this.kvValueLayout = kvValueLayout;
         @Nullable ValueDecoder historicalLocalValueDecoder = null;
         KvStateValueDecoder localValueDecoder;
@@ -295,10 +312,14 @@ public final class KvTablet {
             localValueDecoder = (key, value) -> fullRowValueDecoder.decodeValue(value);
             historicalLocalValueDecoder = historicalPartition ? fullRowValueDecoder : null;
             // historical state and deletion vectors tag each value with its log offset
-            this.stateValueEncoder =
-                    historicalPartition || deletionVectorManager != null
-                            ? valueEncoder::encodeValue
-                            : (value, logOffset) -> valueEncoder.encodeValue(value);
+            if (offsetOnlyKv != null) {
+                this.stateValueEncoder = (value, logOffset) -> OffsetOnlyKv.encode(logOffset);
+            } else {
+                this.stateValueEncoder =
+                        historicalPartition || deletionVectorManager != null
+                                ? valueEncoder::encodeValue
+                                : (value, logOffset) -> valueEncoder.encodeValue(value);
+            }
         } else {
             this.valueReaderFactory =
                     () -> KvValueReader.keyExcluded(projectedValueCodec.newDecoder());
@@ -330,7 +351,8 @@ public final class KvTablet {
                         skipUnchangedUpsert,
                         keyLayout,
                         kvValueLayout,
-                        deletionVectorManager != null);
+                        deletionVectorManager != null,
+                        offsetOnlyKv);
         this.rocksDBStatistics = rocksDBStatistics;
         this.deletionVectorManager = deletionVectorManager;
         this.autoIncrementManager = autoIncrementManager;
@@ -396,6 +418,7 @@ public final class KvTablet {
                 SystemClock.getInstance(),
                 new TableConfig(new Configuration()),
                 null,
+                null,
                 null);
     }
 
@@ -429,6 +452,22 @@ public final class KvTablet {
             @Nullable KvValueTagSpec valueTagSpec)
             throws IOException {
         TableConfig tableConfig = tableInfo.getTableConfig();
+        boolean offsetOnly =
+                Boolean.parseBoolean(
+                        tableInfo.getCustomProperties().toMap().get(OffsetOnlyKv.OPTION));
+        if (offsetOnly) {
+            checkArgument(
+                    tableConfig.isDeletionVectorsEnabled()
+                            && tableConfig.getDataLakeFormat().orElse(null) == DataLakeFormat.PAIMON
+                            && !tableInfo.isPartitioned()
+                            && tableInfo.getSchema().getIndexes().isEmpty()
+                            && changelogImage == ChangelogImage.WAL
+                            && kvFormat == KvFormat.COMPACTED
+                            && (logTablet.getLogFormat() == LogFormat.COMPACTED
+                                    || logTablet.getLogFormat() == LogFormat.ARROW),
+                    "Offset-only benchmark requires a non-partitioned Paimon DV table without secondary indexes,"
+                            + " COMPACTED KV, WAL changelog image and COMPACTED or ARROW log format.");
+        }
         PrefixLayout prefixLayout = null;
         if (serverConf.get(ConfigOptions.KV_USE_PREFIX_BLOOM_FILTER)) {
             if (HISTORICAL_PARTITION_VALUE.equals(tablePath.getPartitionName())) {
@@ -472,7 +511,8 @@ public final class KvTablet {
                 clock,
                 tableConfig,
                 prefixLayout,
-                valueTagSpec);
+                valueTagSpec,
+                offsetOnly ? tableInfo : null);
     }
 
     @VisibleForTesting
@@ -528,6 +568,7 @@ public final class KvTablet {
                 clock,
                 tableConfig,
                 null,
+                null,
                 null);
     }
 
@@ -561,7 +602,8 @@ public final class KvTablet {
             Clock clock,
             TableConfig tableConfig,
             @Nullable PrefixLayout prefixLayout,
-            @Nullable KvValueTagSpec valueTagSpec)
+            @Nullable KvValueTagSpec valueTagSpec,
+            @Nullable TableInfo offsetOnlyTable)
             throws IOException {
         checkNotNull(tableConfig, "tableConfig must not be null.");
         boolean historicalPartition =
@@ -729,7 +771,8 @@ public final class KvTablet {
                     tableConfig.isUpsertSkipUnchanged(),
                     projectedValueCodec,
                     valueTagSpec == null ? null : valueTagSpec.getVisibilityFilter(),
-                    deletionVectorManager);
+                    deletionVectorManager,
+                    offsetOnlyTable);
         } catch (RuntimeException | Error e) {
             IOUtils.closeQuietly(deletionVectorManager);
             IOUtils.closeQuietly(kv);
@@ -786,6 +829,7 @@ public final class KvTablet {
                 autoIncrementManager,
                 clock,
                 tableConfig,
+                null,
                 null,
                 null);
     }
@@ -1168,6 +1212,17 @@ public final class KvTablet {
         this.flushCompleteListener = flushCompleteListener;
     }
 
+    /** Whether this tablet keeps only versions that have not been indexed in Paimon. */
+    public boolean isOffsetOnly() {
+        return offsetOnlyKv != null;
+    }
+
+    /** Returns the number of flushed keys shadowing the installed Paimon snapshot. */
+    @VisibleForTesting
+    public int pendingVersionCount() {
+        return checkNotNull(offsetOnlyKv).size();
+    }
+
     public long getFlushedLogOffset() {
         return flushedLogOffset;
     }
@@ -1336,6 +1391,12 @@ public final class KvTablet {
                         rocksDBKv.recordWriteRejected();
                         throw e;
                     }
+                }
+                if (offsetOnlyKv != null) {
+                    offsetOnlyKv.flush(segment.entries());
+                    completeFlushedSegment(segment);
+                    nextSegment++;
+                    continue;
                 }
                 for (KvPreWriteBuffer.KvEntry entry : segment.entries()) {
                     KvPreWriteBuffer.Value value = entry.getValue();
@@ -1526,6 +1587,7 @@ public final class KvTablet {
 
     /** Reads final physical keys as supplied; this layer does not transform namespaces. */
     public List<ByteArraySlice> multiGet(List<byte[]> keys) throws IOException {
+        requireRowStorage();
         List<byte[]> values;
         if (keys.size() < MIN_KEYS_FOR_SNAPSHOT_LOOKUP) {
             values =
@@ -1563,6 +1625,7 @@ public final class KvTablet {
      * #multiGet} so that clients only observe flushed data.
      */
     public List<ByteArraySlice> multiGetFromBufferOrKv(List<byte[]> keys) throws IOException {
+        requireRowStorage();
         checkState(
                 !historicalPartition,
                 "multiGetFromBufferOrKv is not supported for historical KV tablet %s",
@@ -1633,7 +1696,15 @@ public final class KvTablet {
         }
     }
 
+    private void requireRowStorage() {
+        if (isOffsetOnly()) {
+            throw new UnsupportedOperationException(
+                    "Offset-only benchmark tables do not store KV rows.");
+        }
+    }
+
     private RocksDBKv.PrefixLookup openPrefixLookup(byte[] prefixKey) throws IOException {
+        requireRowStorage();
         return inReadLock(
                 kvLock,
                 () -> {
@@ -1671,6 +1742,7 @@ public final class KvTablet {
      */
     public OpenScanResult openScan(String scannerId, long limit, long initialAccessTimeMs)
             throws IOException {
+        requireRowStorage();
         return inReadLock(
                 kvLock,
                 () -> {
@@ -1791,6 +1863,9 @@ public final class KvTablet {
                         rocksDBKv.close(closeMode);
                     }
                 } finally {
+                    if (offsetOnlyKv != null) {
+                        offsetOnlyKv.close();
+                    }
                     if (deletionVectorManager != null) {
                         deletionVectorManager.close();
                     }

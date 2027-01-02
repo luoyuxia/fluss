@@ -18,6 +18,8 @@
 
 package org.apache.fluss.lake.deletionvectors.index;
 
+import org.apache.fluss.fs.FSDataInputStream;
+import org.apache.fluss.fs.FSDataOutputStream;
 import org.apache.fluss.fs.FileSystem;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.IndexDeltaWriter;
@@ -26,6 +28,7 @@ import org.apache.fluss.lake.deletionvectors.index.RowPosPartitionManifest.Bucke
 import org.apache.fluss.lake.deletionvectors.index.RowPosPartitionManifest.SstFileEntry;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.utils.FileUtils;
+import org.apache.fluss.utils.IOUtils;
 
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.GuardedBy;
@@ -47,6 +50,7 @@ import static org.apache.fluss.fs.utils.FileSystemUtils.copyToLocal;
 import static org.apache.fluss.fs.utils.FileSystemUtils.deleteOrThrow;
 import static org.apache.fluss.fs.utils.FileSystemUtils.writeBytes;
 import static org.apache.fluss.lake.deletionvectors.index.FlussPositionIndexStore.createTempDirectory;
+import static org.apache.fluss.lake.deletionvectors.index.IndexLayout.ASSIGNED_FILE_IDS_VERSION;
 import static org.apache.fluss.lake.deletionvectors.index.IndexLayout.STAGED_FORMAT_VERSION;
 import static org.apache.fluss.lake.deletionvectors.index.RowPosDeltaManifest.partitionKey;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
@@ -63,6 +67,10 @@ final class FsIndexDeltaWriter implements IndexDeltaWriter {
     @Nullable private final File localTmpDir;
     private final long deltaId;
     private final long baseSnapshotId;
+    private final long baseMaxFileId;
+
+    @GuardedBy("lock")
+    private final Set<Long> addedFileIds = new HashSet<>();
 
     private final Object lock = new Object();
 
@@ -92,14 +100,16 @@ final class FsIndexDeltaWriter implements IndexDeltaWriter {
         this.localTmpDir = localTmpDir;
         this.deltaId = deltaId;
         this.baseSnapshotId = baseSnapshotId;
+        this.baseMaxFileId = maxFileId;
         this.maxFileId = maxFileId;
     }
 
     @Override
     public void addStagedBucket(StagedBucketDelta staged) throws IOException {
         TableBucket bucket = staged.getBucket();
+        boolean assigned = staged.getFormatVersion() == ASSIGNED_FILE_IDS_VERSION;
         checkArgument(
-                staged.getFormatVersion() == STAGED_FORMAT_VERSION,
+                assigned || staged.getFormatVersion() == STAGED_FORMAT_VERSION,
                 "Unsupported staged position index part version: %s",
                 staged.getFormatVersion());
         checkArgument(
@@ -116,9 +126,17 @@ final class FsIndexDeltaWriter implements IndexDeltaWriter {
             checkArgument(
                     addedBuckets.add(bucket), "Index delta %s already has %s.", deltaId, bucket);
             for (Map.Entry<Long, String> f : new TreeMap<>(staged.getFiles()).entrySet()) {
-                maxFileId = Math.incrementExact(maxFileId);
-                newIds.put(f.getKey(), maxFileId);
-                addedFiles.put(maxFileId, f.getValue());
+                // Buckets can finish in a different order from their reservations.
+                long id = assigned ? f.getKey() : Math.incrementExact(maxFileId);
+                checkArgument(
+                        id > baseMaxFileId && addedFileIds.add(id),
+                        "Position index file ID %s is already in use.",
+                        id);
+                maxFileId = Math.max(maxFileId, id);
+                if (!assigned) {
+                    newIds.put(f.getKey(), id);
+                }
+                addedFiles.put(id, f.getValue());
             }
         }
         BucketDelta delta =
@@ -173,7 +191,7 @@ final class FsIndexDeltaWriter implements IndexDeltaWriter {
         }
     }
 
-    /** Rewrites the staged SSTs of a part into the delta, with the new file ids. */
+    /** Publishes the staged SSTs, remapping local IDs only when necessary. */
     private List<SstFileEntry> publish(StagedBucketDelta staged, Map<Long, Long> newIds)
             throws IOException {
         if (staged.getSsts().isEmpty()) {
@@ -181,6 +199,24 @@ final class FsIndexDeltaWriter implements IndexDeltaWriter {
         }
         FsPath source = layout.stageDir(staged.getStageId());
         FsPath target = layout.bucketDir(deltaId, staged.getBucket());
+        if (staged.getFormatVersion() == ASSIGNED_FILE_IDS_VERSION) {
+            // Keep the stage intact until the commit succeeds. Copy the bytes, including
+            // tombstones, without opening a RocksDB iterator or building a second SST.
+            for (SstFileEntry file : staged.getSsts()) {
+                FsPath src = new FsPath(source, file.getFileName());
+                FsPath dst = new FsPath(target, file.getFileName());
+                try (FSDataInputStream in = src.getFileSystem().open(src);
+                        FSDataOutputStream out =
+                                dst.getFileSystem()
+                                        .create(dst, FileSystem.WriteMode.NO_OVERWRITE)) {
+                    IOUtils.copyBytes(in, out, false);
+                    if (out.getPos() != file.getFileSize()) {
+                        throw new IOException("Unexpected staged SST length for " + src);
+                    }
+                }
+            }
+            return staged.getSsts();
+        }
         File tmp = createTempDirectory(localTmpDir, "fluss-pkidx-publish-");
         try {
             List<SstFileEntry> published = new ArrayList<>();

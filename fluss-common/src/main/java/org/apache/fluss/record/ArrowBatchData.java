@@ -23,13 +23,16 @@ import org.apache.arrow.memory.ArrowBuf;
 import org.apache.arrow.vector.FieldVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
 
+import javax.annotation.Nullable;
+
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
 /**
  * Holds a scanned Arrow batch together with the log metadata of the batch.
  *
- * <p>This class only supports append-only log tables. CDC tables are not supported.
+ * <p>CDC batches own a copy of the change types because fetch buffers can be released before the
+ * vectors.
  *
  * <p>The caller must close this object after use in order to release the underlying Arrow memory.
  */
@@ -40,14 +43,50 @@ public class ArrowBatchData implements AutoCloseable {
     private final long baseLogOffset;
     private final long timestamp;
     private final int schemaId;
+    @Nullable private final byte[] changeTypes;
+    private final int changeTypeOffset;
     private boolean closed;
 
     public ArrowBatchData(
             VectorSchemaRoot vectorSchemaRoot, long baseLogOffset, long timestamp, int schemaId) {
+        this(vectorSchemaRoot, baseLogOffset, timestamp, schemaId, null, 0);
+    }
+
+    ArrowBatchData(
+            VectorSchemaRoot vectorSchemaRoot,
+            long baseLogOffset,
+            long timestamp,
+            int schemaId,
+            @Nullable byte[] changeTypes,
+            int changeTypeOffset) {
+        this.changeTypes = changeTypes;
+        this.changeTypeOffset = changeTypeOffset;
         this.vectorSchemaRoot = checkNotNull(vectorSchemaRoot, "vectorSchemaRoot must not be null");
         this.baseLogOffset = baseLogOffset;
         this.timestamp = timestamp;
         this.schemaId = schemaId;
+    }
+
+    /** Returns the change type at a row relative to this batch's base offset. */
+    public ChangeType getChangeType(int row) {
+        checkArgument(row >= 0 && row < getRecordCount(), "Row outside Arrow batch.");
+        return changeTypes == null
+                ? ChangeType.APPEND_ONLY
+                : ChangeType.fromByteValue(changeTypes[changeTypeOffset + row]);
+    }
+
+    /** Returns an independently closeable slice without consuming this batch. */
+    public ArrowBatchData slice(int start, int length) {
+        checkArgument(
+                start >= 0 && length > 0 && start <= getRecordCount() - length,
+                "Invalid Arrow batch slice.");
+        return new ArrowBatchData(
+                vectorSchemaRoot.slice(start, length),
+                baseLogOffset + start,
+                timestamp,
+                schemaId,
+                changeTypes,
+                changeTypeOffset + start);
     }
 
     /** Returns the Arrow vectors of this batch. */
@@ -77,7 +116,7 @@ public class ArrowBatchData implements AutoCloseable {
 
     /** Returns the total size in bytes of the underlying Arrow buffers. */
     public long getSizeInBytes() {
-        long size = 0;
+        long size = changeTypes == null ? 0 : getRecordCount();
         for (FieldVector vector : vectorSchemaRoot.getFieldVectors()) {
             for (ArrowBuf buf : vector.getBuffers(false)) {
                 size += buf.readableBytes();
@@ -104,10 +143,9 @@ public class ArrowBatchData implements AutoCloseable {
                 skipRows,
                 getRecordCount());
         int remainingRows = getRecordCount() - skipRows;
-        VectorSchemaRoot slicedRoot = vectorSchemaRoot.slice(skipRows, remainingRows);
-        // release original vector buffers; sliced vectors hold independent copies
+        ArrowBatchData result = slice(skipRows, remainingRows);
         close();
-        return new ArrowBatchData(slicedRoot, baseLogOffset + skipRows, timestamp, schemaId);
+        return result;
     }
 
     /**
@@ -127,9 +165,9 @@ public class ArrowBatchData implements AutoCloseable {
                 "rowCount(%s) must be <= recordCount(%s)",
                 rowCount,
                 getRecordCount());
-        VectorSchemaRoot slicedRoot = vectorSchemaRoot.slice(0, rowCount);
+        ArrowBatchData result = slice(0, rowCount);
         close();
-        return new ArrowBatchData(slicedRoot, baseLogOffset, timestamp, schemaId);
+        return result;
     }
 
     @Override

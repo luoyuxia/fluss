@@ -150,7 +150,8 @@ public class TieringSource<WriteResult>
                 lakeStorage,
                 tieringMetrics,
                 DEFAULT_POLL_TIMEOUT,
-                getLakeTieringIoTmpDirs(lakeTieringConfig, sourceReaderContext.getConfiguration()));
+                getLakeTieringIoTmpDirs(lakeTieringConfig, sourceReaderContext.getConfiguration()),
+                new FileIdRequester(sourceReaderContext::sendSourceEventToCoordinator));
     }
 
     /** This follows the operator uid hash generation logic of flink {@link StreamGraphHasherV2}. */

@@ -63,7 +63,7 @@ public class LogScannerImpl extends AbstractLogScanner<ScanRecords> implements L
     private final long tableId;
     private final boolean isPartitionedTable;
     private final boolean isArrowLogFormat;
-    private final boolean isLogTable;
+    private final boolean supportsArrowBatches;
     private final boolean hasProjection;
 
     private final TableScanSpec scanSpec;
@@ -128,7 +128,8 @@ public class LogScannerImpl extends AbstractLogScanner<ScanRecords> implements L
         this.tableId = tableInfo.getTableId();
         this.isPartitionedTable = tableInfo.isPartitioned();
         this.isArrowLogFormat = tableInfo.getTableConfig().getLogFormat() == LogFormat.ARROW;
-        this.isLogTable = !tableInfo.hasPrimaryKey();
+        this.supportsArrowBatches =
+                !tableInfo.hasPrimaryKey() || tableInfo.getTableConfig().isDeletionVectorsEnabled();
         this.hasProjection = projectedFields != null;
         // add this table to metadata updater.
         metadataUpdater.checkAndUpdateTableMetadata(Collections.singleton(tablePath));
@@ -223,9 +224,9 @@ public class LogScannerImpl extends AbstractLogScanner<ScanRecords> implements L
             throw new UnsupportedOperationException(
                     "Arrow record batch polling is only supported for tables whose log format is ARROW.");
         }
-        if (!isLogTable) {
+        if (!supportsArrowBatches) {
             throw new UnsupportedOperationException(
-                    "Arrow record batch polling is only supported for log tables. CDC scanning is not supported.");
+                    "Arrow record batch polling requires a log table or a primary key table with deletion vectors.");
         }
 
         acquireAndEnsureOpen();

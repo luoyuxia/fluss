@@ -215,6 +215,29 @@ public final class WriteRecord {
                 null);
     }
 
+    /**
+     * Full-row upsert for the offset-only benchmark. The key is projected from Arrow on receipt.
+     */
+    public static WriteRecord forArrowUpsert(
+            TableInfo tableInfo,
+            PhysicalTablePath tablePath,
+            InternalRow row,
+            byte[] key,
+            byte[] bucketKey) {
+        return new WriteRecord(
+                tableInfo,
+                tablePath,
+                key,
+                bucketKey,
+                row,
+                WriteFormat.ARROW_KV,
+                null,
+                -1,
+                MergeMode.DEFAULT,
+                null,
+                null);
+    }
+
     /** Creates a write record for append operation for Arrow format. */
     public static WriteRecord forArrowAppend(
             TableInfo tableInfo,

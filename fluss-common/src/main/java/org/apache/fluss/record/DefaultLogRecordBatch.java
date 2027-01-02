@@ -281,17 +281,28 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
                 "Arrow batch loading requires context to implement ArrowRecordBatchContext, but is %s.",
                 context.getClass().getName());
         ArrowRecordBatchContext arrowRecordBatchContext = (ArrowRecordBatchContext) context;
-        checkArgument(isAppendOnly(), "Arrow batch loading only supports append-only batches.");
         ArrowRecordBatchContext.UnshadedArrowBatchAccess batchAccess =
                 arrowRecordBatchContext.createUnshadedArrowBatchAccess(schemaId);
 
         try {
             int recordsDataOffset = recordsDataOffset();
-            int arrowOffset = position + recordsDataOffset;
-            int arrowLength = sizeInBytes() - recordsDataOffset;
-            batchAccess.loadArrowBatch(segment, arrowOffset, arrowLength);
+            int changeTypeSize = isAppendOnly() ? 0 : getRecordCount();
+            checkArgument(
+                    changeTypeSize >= 0
+                            && recordsDataOffset >= 0
+                            && recordsDataOffset <= sizeInBytes() - changeTypeSize,
+                    "Invalid change type vector length.");
+            byte[] changeTypes = null;
+            if (changeTypeSize > 0) {
+                changeTypes = new byte[changeTypeSize];
+                segment.get(position + recordsDataOffset, changeTypes);
+            }
+            int arrowOffset = recordsDataOffset + changeTypeSize;
+            batchAccess.loadArrowBatch(
+                    segment, position + arrowOffset, sizeInBytes() - arrowOffset);
             ArrowBatchData arrowBatchData =
-                    batchAccess.createArrowBatchData(baseLogOffset(), commitTimestamp(), schemaId);
+                    batchAccess.createArrowBatchData(
+                            baseLogOffset(), commitTimestamp(), schemaId, changeTypes);
             batchAccess = null;
             if (arrowBatchData.getRecordCount() != getRecordCount()) {
                 arrowBatchData.close();

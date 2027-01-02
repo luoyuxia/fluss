@@ -379,6 +379,10 @@ public final class Replica {
                 KvTablet currentKvTablet = kvTablet;
                 return currentKvTablet == null ? 0L : currentKvTablet.liveSstFilesSize();
             }
+            KvTablet currentKvTablet = kvTablet;
+            if (currentKvTablet != null && currentKvTablet.isOffsetOnly()) {
+                return 0L;
+            }
             checkNotNull(kvSnapshotManager, "kvSnapshotManager is null");
             return kvSnapshotManager.getSnapshotSize();
         } else {
@@ -1069,7 +1073,7 @@ public final class Replica {
             cleanupFailedKvInitialization(e);
             throw e;
         }
-        if (!isHistoricalPartition()) {
+        if (!isHistoricalPartition() && !checkNotNull(kvTablet).isOffsetOnly()) {
             startPeriodicKvSnapshot(recovery.snapshot.orElse(null));
         }
     }
@@ -1225,6 +1229,10 @@ public final class Replica {
                 autoIncIDRange = null;
             }
 
+            checkState(
+                    !kvTablet.isOffsetOnly()
+                            || (restoreStartOffset == 0 && logTablet.localLogEndOffset() == 0),
+                    "Offset-only benchmark requires a fresh table without recovery or failover.");
             kvWatermarks.publishRecoveryBoundary(restoreStartOffset);
             if (isHistoricalPartition()) {
                 checkNotNull(kvTablet, "kv tablet should not be null.")

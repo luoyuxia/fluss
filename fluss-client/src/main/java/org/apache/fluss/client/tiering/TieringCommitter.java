@@ -320,7 +320,7 @@ public class TieringCommitter<WriteResult, Committable> {
                         result.baseLakeSnapshotId(),
                         registeredBase);
             }
-            base = loadPositionIndexDeltaBase(tableId, store, baseSnapshotId);
+            base = loadPositionIndexDeltaBase(admin, tableId, store, baseSnapshotId);
             offsets =
                     flussTableLakeSnapshotCommitter.prepareLakeSnapshot(
                             tableId, path, tieredLogEndOffsets);
@@ -451,8 +451,9 @@ public class TieringCommitter<WriteResult, Committable> {
         }
     }
 
-    private PositionIndexDeltaBase loadPositionIndexDeltaBase(
-            long tableId, PositionIndexStore store, @Nullable Long baseSnapshotId)
+    /** Reads the file ID high-water mark of the exact snapshot used to plan a tiering round. */
+    public static PositionIndexDeltaBase loadPositionIndexDeltaBase(
+            Admin admin, long tableId, PositionIndexStore store, @Nullable Long baseSnapshotId)
             throws Exception {
         if (baseSnapshotId == null) {
             return PositionIndexDeltaBase.EMPTY_LAKE;

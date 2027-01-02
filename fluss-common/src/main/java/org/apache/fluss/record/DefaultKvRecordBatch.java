@@ -59,7 +59,7 @@ import java.util.NoSuchElementException;
  *
  * <pre>
  * -----------------------------------------------------------------------------------------------
- * | Unused (1-7) | Has MutationType (0)
+ * | Unused (2-7) | Arrow upserts (1) | Has MutationType (0)
  * -----------------------------------------------------------------------------------------------
  * </pre>
  *
@@ -90,6 +90,8 @@ public class DefaultKvRecordBatch implements KvRecordBatch {
 
     /** Attribute flag indicating that each record carries a mutation type byte. */
     static final byte HAS_MUTATION_TYPE_FLAG = 0x01;
+
+    static final byte ARROW_UPSERT_FLAG = 0x02;
 
     public static final int KV_OVERHEAD = LENGTH_OFFSET + LENGTH_LENGTH;
 
@@ -177,6 +179,12 @@ public class DefaultKvRecordBatch implements KvRecordBatch {
         return (buffer.get(buffer.position() + ATTRIBUTES_OFFSET) & HAS_MUTATION_TYPE_FLAG) != 0;
     }
 
+    /** Whether the KV body is a full-row Arrow IPC batch for the offset-only benchmark. */
+    @Internal
+    public boolean isArrowUpsert() {
+        return (segment.get(position + ATTRIBUTES_OFFSET) & ARROW_UPSERT_FLAG) != 0;
+    }
+
     public MemorySegment getMemorySegment() {
         return segment;
     }
@@ -187,6 +195,9 @@ public class DefaultKvRecordBatch implements KvRecordBatch {
 
     @Override
     public Iterable<KvRecord> records(ReadContext readContext) {
+        if (isArrowUpsert()) {
+            throw new InvalidKvMutationException("Arrow upserts require the offset-only writer.");
+        }
         return () -> iterator(readContext);
     }
 

@@ -33,6 +33,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -81,6 +82,69 @@ class PositionIndexBufferTest {
                             tuple(key(1), null),
                             tuple(key(128), new FilePos(0, 1)),
                             tuple(key(255), new FilePos(0, 0)));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testFixedWidthKeysWithDeletesAndRewrites(boolean spill) throws IOException {
+        pool = new WriterMemoryPool(2 << 20);
+        try (PositionIndexBuffer buffer = new PositionIndexBuffer(pool, tempDir)) {
+            int old = buffer.addFile("old");
+            int live = buffer.addFile("live");
+            int count = 8192;
+            List<Tuple> expected = new ArrayList<>();
+            for (int i = 0; i < count; i++) {
+                // Permute both the high and low bytes, including values above 127.
+                int value = (i * 257) % count;
+                buffer.add(fixedKey(value), value, live, value);
+                expected.add(tuple(fixedKey(i), new FilePos(live, i)));
+            }
+            if (spill) {
+                buffer.spill();
+            }
+            buffer.add(fixedKey(255), -1, -1, -1);
+            buffer.add(fixedKey(count), PositionIndexBuffer.REWRITTEN_APPEND_OFFSET, live, count);
+            buffer.add(fixedKey(count), 42, old, 0);
+            buffer.markFileRewritten(old);
+            expected.add(tuple(fixedKey(count), new FilePos(live, count)));
+
+            buffer.writeTo(writer);
+            assertThat(writer.entries).containsExactlyElementsOf(expected);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testDuplicateInLargeRun(boolean mixedWidths) throws IOException {
+        pool = new WriterMemoryPool(2 << 20);
+        try (PositionIndexBuffer buffer = new PositionIndexBuffer(pool, tempDir)) {
+            int file = buffer.addFile("data");
+            for (int i = 4096; i > 0; i--) {
+                buffer.add(fixedKey(i), i, file, i);
+            }
+            byte[] first = mixedWidths ? key(0) : fixedKey(0);
+            buffer.add(first, 0, file, 0);
+            buffer.add(fixedKey(1), 7, file, 7);
+            assertThatThrownBy(() -> buffer.writeTo(writer))
+                    .isInstanceOf(DuplicatePrimaryKeyException.class)
+                    .hasMessage("Duplicate live key at offsets 1 and 7");
+            assertThat(writer.entries).containsExactly(tuple(first, new FilePos(file, 0)));
+        }
+    }
+
+    @Test
+    void testOrderedRunStillChecksDuplicates() throws IOException {
+        pool = new WriterMemoryPool(2 << 20);
+        try (PositionIndexBuffer buffer = new PositionIndexBuffer(pool, tempDir)) {
+            int file = buffer.addFile("data");
+            for (int i = 0; i < 4096; i++) {
+                buffer.add(fixedKey(i), i, file, i);
+            }
+            buffer.add(fixedKey(4095), 4096, file, 4096);
+            assertThatThrownBy(() -> buffer.writeTo(writer))
+                    .isInstanceOf(DuplicatePrimaryKeyException.class)
+                    .hasMessage("Duplicate live key at offsets 4095 and 4096");
         }
     }
 
@@ -163,6 +227,11 @@ class PositionIndexBufferTest {
             assertThat(pool.used()).isPositive();
             assertThat(tempDir.listFiles()).hasSize(1);
         }
+    }
+
+    private static byte[] fixedKey(int value) {
+        // A third varying byte exercises an odd number of radix passes.
+        return ByteBuffer.allocate(16).putInt(8, value).put(15, (byte) (value * 63)).array();
     }
 
     private static byte[] key(int value) {

@@ -802,7 +802,8 @@ public final class RecordAccumulator {
                                 batchSizeEstimator.getEstimatedBatchSize(physicalTablePath),
                                 writerBufferPool.pageSize()));
 
-        if (writeRecord.getWriteFormat() == WriteFormat.ARROW_LOG) {
+        if (writeRecord.getWriteFormat() == WriteFormat.ARROW_LOG
+                || writeRecord.getWriteFormat() == WriteFormat.ARROW_KV) {
             // pre-allocate a batch memory size for Arrow, if it is not sufficient during batching,
             // it will allocate memory from heap
             return writerBufferPool.allocatePages(pagesPerBatch);
@@ -1303,6 +1304,7 @@ public final class RecordAccumulator {
         // If the table is kv table we need to create a kv batch, otherwise we create a log batch.
         int writeLimit = outputView.getPreAllocatedSize();
         switch (writeFormat) {
+            case ARROW_KV:
             case COMPACTED_KV:
             case INDEXED_KV:
                 return new KvWriteBatch(
@@ -1318,7 +1320,15 @@ public final class RecordAccumulator {
                         writeRecord.getMergeMode(),
                         isHistoricalPartition,
                         writeRecord.hasMutationType(),
-                        clock.milliseconds());
+                        clock.milliseconds(),
+                        writeFormat == WriteFormat.ARROW_KV
+                                ? arrowWriterPool.getOrCreateWriter(
+                                        tableInfo.getTableId(),
+                                        schemaId,
+                                        writeLimit,
+                                        tableInfo.getRowType(),
+                                        tableInfo.getTableConfig().getArrowCompressionInfo())
+                                : null);
 
             case ARROW_LOG:
                 VariantShreddingManager.TableState shreddingState =

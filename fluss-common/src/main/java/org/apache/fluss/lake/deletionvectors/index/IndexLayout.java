@@ -47,6 +47,8 @@ final class IndexLayout {
 
     /** The format version of staged SSTs, which the staged part records. */
     static final int STAGED_FORMAT_VERSION = 1;
+    // SSTs already contain table-wide file IDs and RocksDB tombstones.
+    static final int ASSIGNED_FILE_IDS_VERSION = 2;
 
     private final FsPath rowPosDir;
 

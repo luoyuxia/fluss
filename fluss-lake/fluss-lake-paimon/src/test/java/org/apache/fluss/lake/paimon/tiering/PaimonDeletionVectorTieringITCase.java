@@ -27,12 +27,15 @@ import org.apache.fluss.lake.deletionvectors.FilePos;
 import org.apache.fluss.lake.deletionvectors.index.FlussPositionIndexStore;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.LocalBucketDelta;
 import org.apache.fluss.lake.paimon.testutils.FlinkPaimonTieringTestBase;
+import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.rocksdb.RocksIteratorWrapper;
 import org.apache.fluss.row.encode.KeyEncoder;
+import org.apache.fluss.server.kv.KvTablet;
+import org.apache.fluss.server.replica.Replica;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
 import org.apache.fluss.server.zk.data.lake.LakeTable.LakeSnapshotMetadata;
 import org.apache.fluss.testutils.TestTableNames;
@@ -63,6 +66,8 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.io.File;
 import java.nio.file.Files;
@@ -82,6 +87,7 @@ import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.apache.paimon.deletionvectors.DeletionVectorsIndexFile.DELETION_VECTORS_INDEX;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** End-to-end checks for Fluss primary keys tiered to bucketed Paimon append tables. */
 class PaimonDeletionVectorTieringITCase extends FlinkPaimonTieringTestBase {
@@ -126,6 +132,65 @@ class PaimonDeletionVectorTieringITCase extends FlinkPaimonTieringTestBase {
     void testUpdatesAndDeletesAcrossSnapshots() throws Exception {
         Map<Integer, Tuple2<String, Long>> initial = tierFourSnapshots();
         checkOriginalSnapshot(initial);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"COMPACTED,false", "ARROW,false", "ARROW,true"})
+    void testOffsetOnlyVersionsRetireAfterTiering(LogFormat logFormat, boolean clientArrow)
+            throws Exception {
+        Map<String, String> properties = new HashMap<>();
+        properties.put(ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED.key(), "true");
+        properties.put(ConfigOptions.TABLE_REPLICATION_FACTOR.key(), "3");
+        properties.put(ConfigOptions.TABLE_CHANGELOG_IMAGE.key(), "WAL");
+        properties.put(ConfigOptions.TABLE_KV_FORMAT.key(), "COMPACTED");
+        properties.put(ConfigOptions.TABLE_LOG_FORMAT.key(), logFormat.name());
+        Map<String, String> custom = new HashMap<>();
+        custom.put("benchmark.paimon.offset-only", "true");
+        custom.put("benchmark.paimon.client-arrow", Boolean.toString(clientArrow));
+        createPkTable(path, 1, properties, custom);
+        openDvTable(1);
+        Replica leader = getLeaderReplica(new TableBucket(info.getTableId(), 0));
+        assertThat(leader.getLogTablet().getLogFormat()).isEqualTo(logFormat);
+        KvTablet kv = leader.getKvTablet();
+        assertThat(kv.isOffsetOnly()).isTrue();
+        assertThat(leader.getKvSnapshotManager()).isNull();
+        assertThatThrownBy(() -> kv.multiGet(Collections.emptyList()))
+                .isInstanceOf(UnsupportedOperationException.class);
+        try (Table table = conn.getTable(path)) {
+            UpsertWriter writer = table.newUpsert().createWriter();
+            writer.upsert(row(1, "a"));
+            writer.upsert(row(1, "b"));
+            writer.upsert(row(2, "c"));
+            writer.flush();
+            assertThat(kv.pendingVersionCount()).isEqualTo(2);
+            assertThat(leader.getLogTablet().getMinRetainOffset()).isZero();
+            job = buildTieringJob(execEnv);
+            checkSnapshot("1=b", "2=c");
+            assertVersionsRetired(leader);
+
+            writer.upsert(row(1, "d"));
+            writer.delete(row(2, "c"));
+            writer.flush();
+            checkSnapshot("1=d");
+            assertVersionsRetired(leader);
+
+            writer.delete(row(1, "d"));
+            writer.upsert(row(1, "e"));
+            writer.upsert(row(2, "f"));
+            writer.flush();
+            checkSnapshot("1=e", "2=f");
+            assertVersionsRetired(leader);
+        }
+    }
+
+    private void assertVersionsRetired(Replica leader) throws Exception {
+        retry(
+                Duration.ofSeconds(5),
+                () -> {
+                    assertThat(leader.getKvTablet().pendingVersionCount()).isZero();
+                    assertThat(leader.getLogTablet().getMinRetainOffset())
+                            .isEqualTo(leader.getLogTablet().localLogEndOffset());
+                });
     }
 
     @Test
@@ -276,6 +341,10 @@ class PaimonDeletionVectorTieringITCase extends FlinkPaimonTieringTestBase {
                 Collections.singletonMap(
                         ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED.key(), "true"),
                 options);
+        openDvTable(bucketCount);
+    }
+
+    private void openDvTable(int bucketCount) throws Exception {
         info = admin.getTableInfo(path).get();
         buckets = BucketCalculator.forBucketKeyRow(info);
         lake = (FileStoreTable) paimonCatalog.getTable(toPaimon(path));

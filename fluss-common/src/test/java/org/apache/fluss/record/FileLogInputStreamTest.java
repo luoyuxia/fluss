@@ -581,6 +581,7 @@ public class FileLogInputStreamTest extends LogTestBase {
                             DATA1_ROW_TYPE, DEFAULT_SCHEMA_ID, schemaGetter)) {
                 try (ArrowBatchData arrowBatchData = batch.loadArrowBatch(readContext)) {
                     assertThat(arrowBatchData.getRecordCount()).isEqualTo(data.size());
+                    assertThat(arrowBatchData.getChangeType(0)).isEqualTo(ChangeType.APPEND_ONLY);
                     assertThat(arrowBatchData.getBaseLogOffset()).isEqualTo(0L);
                     assertThat(arrowBatchData.getSchemaId()).isEqualTo(DEFAULT_SCHEMA_ID);
 
@@ -593,6 +594,49 @@ public class FileLogInputStreamTest extends LogTestBase {
                         assertThat(stringVector.getObject(i).toString()).isEqualTo(data.get(i)[1]);
                     }
                 }
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(bytes = {LOG_MAGIC_VALUE_V0, LOG_MAGIC_VALUE_V1, LOG_MAGIC_VALUE_V2})
+    void testArrowChangeTypesFollowSlices(byte magic) throws Exception {
+        MemoryLogRecords records =
+                createBasicMemoryLogRecords(
+                        DATA1_ROW_TYPE,
+                        DEFAULT_SCHEMA_ID,
+                        42L,
+                        1234L,
+                        magic,
+                        7L,
+                        3,
+                        Arrays.asList(
+                                ChangeType.INSERT,
+                                ChangeType.UPDATE_BEFORE,
+                                ChangeType.UPDATE_AFTER,
+                                ChangeType.DELETE),
+                        Arrays.asList(
+                                new Object[] {1, "a"},
+                                new Object[] {2, "before"},
+                                new Object[] {2, "after"},
+                                new Object[] {3, "c"}),
+                        LogFormat.ARROW,
+                        ArrowCompressionInfo.DEFAULT_COMPRESSION);
+        try (LogRecordReadContext context =
+                LogRecordReadContext.createArrowReadContext(
+                        DATA1_ROW_TYPE, DEFAULT_SCHEMA_ID, TEST_SCHEMA_GETTER)) {
+            ArrowBatchData batch = records.batches().iterator().next().loadArrowBatch(context);
+            assertThat(batch.getChangeType(0)).isEqualTo(ChangeType.INSERT);
+            assertThat(batch.getChangeType(3)).isEqualTo(ChangeType.DELETE);
+            try (ArrowBatchData updates =
+                    batch.sliceAndTransferOwnership(1).truncateAndTransferOwnership(2)) {
+                assertThat(updates.getBaseLogOffset()).isEqualTo(43L);
+                assertThat(updates.getChangeType(0)).isEqualTo(ChangeType.UPDATE_BEFORE);
+                assertThat(updates.getChangeType(1)).isEqualTo(ChangeType.UPDATE_AFTER);
+                assertThat(updates.getVectorSchemaRoot().getVector(1).getObject(1).toString())
+                        .isEqualTo("after");
+                assertThatThrownBy(() -> updates.getChangeType(2))
+                        .isInstanceOf(IllegalArgumentException.class);
             }
         }
     }

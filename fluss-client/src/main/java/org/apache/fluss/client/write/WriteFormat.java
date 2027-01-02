@@ -26,6 +26,7 @@ public enum WriteFormat {
     ARROW_LOG(true),
     INDEXED_LOG(true),
     COMPACTED_LOG(true),
+    ARROW_KV(false),
     INDEXED_KV(false),
     COMPACTED_KV(false);
 
@@ -48,6 +49,7 @@ public enum WriteFormat {
         switch (this) {
             case INDEXED_KV:
                 return KvFormat.INDEXED;
+            case ARROW_KV:
             case COMPACTED_KV:
                 return KvFormat.COMPACTED;
             default:

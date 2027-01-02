@@ -32,6 +32,7 @@ import org.roaringbitmap.longlong.Roaring64Bitmap;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.time.Duration;
 import java.util.Arrays;
@@ -69,6 +70,45 @@ class PositionIndexTest {
     @AfterEach
     void afterEach() {
         index.close();
+    }
+
+    @Test
+    void testReusePositionOnlyOnceForTheSameSnapshot() throws Exception {
+        assertThat(index.containsKey(new byte[] {'a'})).isTrue();
+        assertThat(index.containsKey(new byte[] {'x'})).isFalse();
+        assertThat(lookup("b", "a")).containsOnly(entry("file1", bitmapOf(0, 1)));
+        assertThat(index.reusedPositions()).isOne();
+
+        assertThat(lookup("a")).containsOnly(entry("file1", bitmapOf(0)));
+        assertThat(index.reusedPositions()).isOne();
+    }
+
+    @Test
+    void testOverflowFallsBackToPositionIndex() throws Exception {
+        String[] keys = new String[PendingDeletes.BATCH_SIZE + 1];
+        for (int i = 0; i < keys.length; i++) {
+            keys[i] = "key" + i;
+            rows.put(keys[i], new FilePos(0, i));
+        }
+        ingest("file2", Collections.emptyList());
+        for (String key : keys) {
+            assertThat(index.containsKey(key.getBytes(StandardCharsets.UTF_8))).isTrue();
+        }
+        assertThat(lookup(keys).get("file2").getLongCardinality()).isEqualTo(keys.length);
+        assertThat(index.reusedPositions()).isEqualTo(PendingDeletes.BATCH_SIZE);
+    }
+
+    @Test
+    void testSnapshotSwitchDiscardsPreviouslyReadPositions() throws Exception {
+        assertThat(index.containsKey(new byte[] {'a'})).isTrue();
+        assertThat(index.containsKey(new byte[] {'b'})).isTrue();
+        rows.put("a", new FilePos(0, 5));
+        rows.put("b", null);
+        ingest("file2", Collections.emptyList());
+
+        assertThat(lookup("a")).containsOnly(entry("file2", bitmapOf(5)));
+        assertThatThrownBy(() -> lookup("b")).hasMessageContaining("no row for a key");
+        assertThat(index.reusedPositions()).isZero();
     }
 
     @Test

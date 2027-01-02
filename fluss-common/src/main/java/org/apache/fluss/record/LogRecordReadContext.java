@@ -485,7 +485,7 @@ public class LogRecordReadContext
 
         @Override
         public ArrowBatchData createArrowBatchData(
-                long baseLogOffset, long timestamp, int schemaId) {
+                long baseLogOffset, long timestamp, int schemaId, @Nullable byte[] changeTypes) {
             if (target != null) {
                 int[] schemaMapping = getSchemaEvolutionMapping(schemaId);
                 int[] outputMapping =
@@ -508,7 +508,8 @@ public class LogRecordReadContext
                 }
             }
             ArrowBatchData arrowBatchData =
-                    new ArrowBatchData(outputRoot, baseLogOffset, timestamp, schemaId);
+                    new ArrowBatchData(
+                            outputRoot, baseLogOffset, timestamp, schemaId, changeTypes, 0);
             outputRoot = null;
             readRoot = null;
             return arrowBatchData;

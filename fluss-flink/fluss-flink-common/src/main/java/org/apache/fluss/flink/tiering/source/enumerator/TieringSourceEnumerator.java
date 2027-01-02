@@ -23,6 +23,7 @@ import org.apache.fluss.client.ConnectionFactory;
 import org.apache.fluss.client.admin.Admin;
 import org.apache.fluss.client.metadata.MetadataUpdater;
 import org.apache.fluss.client.tiering.LakeFileChangeSplit;
+import org.apache.fluss.client.tiering.TieringCommitter;
 import org.apache.fluss.client.tiering.TieringCommitterInitContext;
 import org.apache.fluss.client.tiering.TieringLogSplit;
 import org.apache.fluss.client.tiering.TieringSplit;
@@ -31,6 +32,7 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.flink.metrics.FlinkMetricRegistry;
 import org.apache.fluss.flink.tiering.event.FailedTieringEvent;
+import org.apache.fluss.flink.tiering.event.FileIdRequest;
 import org.apache.fluss.flink.tiering.event.FinishedTieringEvent;
 import org.apache.fluss.flink.tiering.event.LakeFileChangesProcessedEvent;
 import org.apache.fluss.flink.tiering.event.TieringReachMaxDurationEvent;
@@ -39,9 +41,12 @@ import org.apache.fluss.flink.tiering.source.split.FlinkTieringSplit;
 import org.apache.fluss.flink.tiering.source.state.TieringSourceEnumeratorState;
 import org.apache.fluss.lake.committer.LakeCommitter;
 import org.apache.fluss.lake.committer.TieringStats;
+import org.apache.fluss.lake.deletionvectors.index.FlussPositionIndexStore;
+import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.PositionIndexDeltaBase;
 import org.apache.fluss.lake.lakestorage.LakeStorage;
 import org.apache.fluss.lake.writer.LakeTieringFactory;
 import org.apache.fluss.lake.writer.TieringTableValidator;
+import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
@@ -55,12 +60,14 @@ import org.apache.fluss.rpc.messages.PbLakeTieringStats;
 import org.apache.fluss.rpc.messages.PbLakeTieringTableInfo;
 import org.apache.fluss.rpc.metrics.ClientMetricGroup;
 import org.apache.fluss.utils.ExceptionUtils;
+import org.apache.fluss.utils.FlussPaths;
 import org.apache.fluss.utils.IOUtils;
 
 import org.apache.flink.api.connector.source.ReaderInfo;
 import org.apache.flink.api.connector.source.SourceEvent;
 import org.apache.flink.api.connector.source.SplitEnumerator;
 import org.apache.flink.api.connector.source.SplitEnumeratorContext;
+import org.apache.flink.api.java.tuple.Tuple2;
 import org.apache.flink.metrics.groups.SplitEnumeratorMetricGroup;
 import org.apache.flink.util.FlinkRuntimeException;
 import org.slf4j.Logger;
@@ -334,6 +341,14 @@ public class TieringSourceEnumerator
 
     @Override
     public void handleSourceEvent(int subtaskId, SourceEvent sourceEvent) {
+        if (sourceEvent instanceof FileIdRequest) {
+            FileIdRequest request = (FileIdRequest) sourceEvent;
+            TieringTable table = tieringTables.get(request.getTableId());
+            long first = closed || table == null ? -1L : table.reserveFileIds(request);
+            context.sendEventToSourceReader(subtaskId, new FileIdRequest.Response(request, first));
+            return;
+        }
+
         if (sourceEvent instanceof LakeFileChangesProcessedEvent) {
             LakeFileChangesProcessedEvent event = (LakeFileChangesProcessedEvent) sourceEvent;
             TieringTable table = tieringTables.get(event.getTableId());
@@ -542,7 +557,7 @@ public class TieringSourceEnumerator
                 // Reading lake history and planning file scans can block the coordinator thread.
                 context.callAsync(
                         () -> planSplitsForDeletionVectorTable(info),
-                        (splits, error) -> {
+                        (plan, error) -> {
                             if (!isCurrentAssignment(table)) {
                                 return;
                             }
@@ -550,11 +565,11 @@ public class TieringSourceEnumerator
                                 planningFailed(table, error);
                                 return;
                             }
-                            enqueueSplits(table, info, splits, start);
+                            enqueueSplits(table, info, plan.f0, start, plan.f1);
                             assignSplits();
                         });
             } else {
-                enqueueSplits(table, info, planTieringSplits(info), start);
+                enqueueSplits(table, info, planTieringSplits(info), start, null);
             }
         } catch (Exception e) {
             planningFailed(table, e);
@@ -567,14 +582,34 @@ public class TieringSourceEnumerator
         }
     }
 
-    private List<TieringSplit> planSplitsForDeletionVectorTable(TableInfo table) throws Exception {
+    private Tuple2<List<TieringSplit>, PositionIndexDeltaBase> planSplitsForDeletionVectorTable(
+            TableInfo table) throws Exception {
         validateTable(table);
         TieringCommitterInitContext initContext =
                 new TieringCommitterInitContext(
                         table.getTablePath(), table, lakeTieringConfig, flussConf);
         try (LakeCommitter<?, ?> committer = lakeTieringFactory.createLakeCommitter(initContext)) {
-            return splitGenerator.generateSplitsForDeletionVectorTable(
-                    table, committer, lakeStorage);
+            List<TieringSplit> splits =
+                    splitGenerator.generateSplitsForDeletionVectorTable(
+                            table, committer, lakeStorage);
+            PositionIndexDeltaBase base = null;
+            if (!splits.isEmpty()
+                    && splits.get(0) instanceof TieringLogSplit
+                    && table.getTableConfig().getDataLakeFormat().orElse(null)
+                            == DataLakeFormat.PAIMON) {
+                long snapshotId = splits.get(0).getBaseLakeSnapshotId();
+                base =
+                        snapshotId == TieringSplit.NO_LAKE_SNAPSHOT_ID
+                                ? PositionIndexDeltaBase.EMPTY_LAKE
+                                : TieringCommitter.loadPositionIndexDeltaBase(
+                                        flussAdmin,
+                                        table.getTableId(),
+                                        new FlussPositionIndexStore(
+                                                FlussPaths.remoteLakeTableSnapshotDir(
+                                                        table, flussConf)),
+                                        snapshotId);
+            }
+            return Tuple2.of(splits, base);
         }
     }
 
@@ -606,7 +641,11 @@ public class TieringSourceEnumerator
     }
 
     private void enqueueSplits(
-            TieringTable table, TableInfo info, List<TieringSplit> splits, long start) {
+            TieringTable table,
+            TableInfo info,
+            List<TieringSplit> splits,
+            long start,
+            @Nullable PositionIndexDeltaBase base) {
         LOG.info(
                 "Generated {} tiering splits for table {} in {} ms.",
                 splits.size(),
@@ -622,7 +661,9 @@ public class TieringSourceEnumerator
 
         // Shuffle so a timeout does not always skip the same buckets.
         Collections.shuffle(splits);
-        pendingSplits.addAll(populateTieringRoundMetadata(splits));
+        List<TieringSplit> planned = populateTieringRoundMetadata(splits);
+        table.startRound(planned.get(0).getTieringRoundTimestamp(), base);
+        pendingSplits.addAll(planned);
         if (info.getTableConfig().isDeletionVectorsEnabled()) {
             TieringSplit first = splits.get(0);
             if (first instanceof LakeFileChangeSplit) {
@@ -840,6 +881,32 @@ public class TieringSourceEnumerator
         // Consume only the first completion event for the snapshot we are waiting for.
         @Nullable private Long pendingFileChangeSnapshotId;
         private boolean reachedMaxDuration;
+        @Nullable private PositionIndexDeltaBase fileIdBase;
+        private long lastFileId;
+        private long roundTimestamp;
+
+        void startRound(long timestamp, @Nullable PositionIndexDeltaBase base) {
+            roundTimestamp = timestamp;
+            fileIdBase = base;
+            if (base != null) {
+                lastFileId = base.getMaxFileId();
+            }
+        }
+
+        // All readers of this table share one counter on the coordinator thread.
+        long reserveFileIds(FileIdRequest request) {
+            int count = request.getCount();
+            if (request.getTableId() != id
+                    || fileIdBase == null
+                    || !request.matches(fileIdBase.getSnapshotId(), roundTimestamp)
+                    || count <= 0
+                    || lastFileId > Long.MAX_VALUE - count) {
+                return -1L;
+            }
+            long first = lastFileId + 1;
+            lastFileId += count;
+            return first;
+        }
 
         TieringTable(long id, long epoch, TablePath path) {
             this.id = id;

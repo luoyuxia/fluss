@@ -144,6 +144,7 @@ public class TieringSplitReader<WriteResult>
     private final Set<TieringSplit> currentEmptySplits;
 
     private final TieringMetrics tieringMetrics;
+    @Nullable private final FileIdRequester fileIds;
     private final boolean unshadedArrowAvailable;
     @Nullable private final String[] ioTmpDirs;
     private final LakeStorage lakeStorage;
@@ -157,7 +158,9 @@ public class TieringSplitReader<WriteResult>
             Duration pollTimeout,
             TieringMetrics tieringMetrics,
             @Nullable String[] ioTmpDirs,
-            LakeStorage lakeStorage) {
+            LakeStorage lakeStorage,
+            @Nullable FileIdRequester fileIds) {
+        this.fileIds = fileIds;
         this.lakeStorage = checkNotNull(lakeStorage);
         this.lakeTieringFactory = lakeTieringFactory;
         // owned by TieringSourceReader
@@ -306,23 +309,38 @@ public class TieringSplitReader<WriteResult>
             subscribeLog(split, handler.startingOffset(), handler.stoppingOffset());
         }
 
-        ScanRecords scanRecords = checkNotNull(currentLogScanner).poll(pollTimeout);
-        if (!scanRecords.buckets().contains(bucket)) {
-            return null;
-        }
         long stoppingOffset = handler.stoppingOffset();
-        boolean finished =
-                processBucketRecords(
-                        bucket,
-                        scanRecords.records(bucket),
-                        (records, lakeWriterSupplier, endOffset) ->
-                                writeLogRecords(
-                                        records,
-                                        handler::shouldWrite,
-                                        lakeWriterSupplier,
-                                        endOffset),
-                        scanRecords.consumedUpToOffset(bucket),
-                        stoppingOffset);
+        boolean finished;
+        if (useRecordBatchPath()) {
+            try (ArrowScanRecords batches =
+                    ((LogScannerImpl) checkNotNull(currentLogScanner))
+                            .pollRecordBatch(pollTimeout)) {
+                if (!batches.buckets().contains(bucket)) {
+                    return null;
+                }
+                finished =
+                        processBucketRecords(
+                                bucket,
+                                batches.records(bucket),
+                                this::handleArrowBatchRecords,
+                                batches.consumedUpToOffset(bucket),
+                                stoppingOffset);
+            }
+        } else {
+            ScanRecords scanRecords = checkNotNull(currentLogScanner).poll(pollTimeout);
+            if (!scanRecords.buckets().contains(bucket)) {
+                return null;
+            }
+            finished =
+                    processBucketRecords(
+                            bucket,
+                            scanRecords.records(bucket),
+                            (records, writer, endOffset) ->
+                                    writeLogRecords(
+                                            records, handler::shouldWrite, writer, endOffset),
+                            scanRecords.consumedUpToOffset(bucket),
+                            stoppingOffset);
+        }
         if (!finished) {
             return null;
         }
@@ -563,7 +581,7 @@ public class TieringSplitReader<WriteResult>
     }
 
     /**
-     * Uses Arrow batches for append-only Paimon tables unless the schema contains VARIANT. The
+     * Uses Arrow batches for Paimon append tables, including those with Fluss deletion vectors. The
      * Fluss row reader reconstructs shredded values and handles nested VARIANT fields before
      * passing them to Paimon.
      */
@@ -575,7 +593,8 @@ public class TieringSplitReader<WriteResult>
 
         currentTableUseRecordBatchPath =
                 unshadedArrowAvailable
-                        && !tableInfo.hasPrimaryKey()
+                        && (!tableInfo.hasPrimaryKey()
+                                || tableInfo.getTableConfig().isDeletionVectorsEnabled())
                         && tableInfo.getTableConfig().getLogFormat() == LogFormat.ARROW
                         && tableInfo.getTableConfig().getDataLakeFormat().orElse(null)
                                 == DataLakeFormat.PAIMON
@@ -796,7 +815,12 @@ public class TieringSplitReader<WriteResult>
             }
             long batchSizeInBytes = batchToWrite.getSizeInBytes();
             try (ArrowRecordBatch arrowRecordBatch = new ArrowRecordBatch(batchToWrite)) {
-                batchWriter.write(arrowRecordBatch);
+                if (currentDeletionVectorSplitHandler == null) {
+                    batchWriter.write(arrowRecordBatch);
+                } else {
+                    currentDeletionVectorSplitHandler.writeArrowBatch(
+                            arrowRecordBatch, batchWriter);
+                }
             }
             if (batchSizeInBytes > 0) {
                 tieringMetrics.recordBytesRead(batchSizeInBytes);
@@ -839,7 +863,12 @@ public class TieringSplitReader<WriteResult>
                         ? FlussPaths.remoteLakeTableSnapshotDir(
                                 table, connection.getConfiguration())
                         : null,
-                withIndex ? writerMemoryPool : null);
+                withIndex ? writerMemoryPool : null) {
+            @Override
+            public long reserveFileIds(int count) throws IOException {
+                return fileIds == null ? -1L : fileIds.reserve(split, count);
+            }
+        };
     }
 
     private TableBucketWriteResult<WriteResult> completeLakeWriter(

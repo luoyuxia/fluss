@@ -60,6 +60,12 @@ public final class PositionIndexBuffer implements WriterMemoryPool.MemoryOwner, 
     private static final int MERGE_FAN_IN = 32;
     // Entry, array header, alignment, list references and sort scratch space.
     private static final int ENTRY_OVERHEAD = 80;
+    // A single BIGINT primary key occupies 16 bytes in the binary row encoding.
+    private static final int RADIX_KEY_BYTES = 16;
+    private static final int MIN_RADIX_ENTRIES = 4096;
+    // One scratch reference per entry and a 256-bin histogram per byte, amortized over a run.
+    private static final int RADIX_OVERHEAD =
+            Long.BYTES + RADIX_KEY_BYTES * 256 * Integer.BYTES / MIN_RADIX_ENTRIES;
     private static final Comparator<Entry> ORDER =
             Comparator.comparing((Entry e) -> e.key, UnsignedBytes.lexicographicalComparator())
                     .thenComparingLong(e -> e.offset);
@@ -130,6 +136,9 @@ public final class PositionIndexBuffer implements WriterMemoryPool.MemoryOwner, 
     /** Adds a row position or a tombstone to the sort. */
     public void add(byte[] key, long offset, int fileId, long position) throws IOException {
         long bytes = ENTRY_OVERHEAD + (long) key.length;
+        if (key.length == RADIX_KEY_BYTES) {
+            bytes += RADIX_OVERHEAD;
+        }
         pool.reserve(this, bytes);
         reserved += bytes;
         entries.add(new Entry(key, offset, fileId, position));
@@ -214,9 +223,70 @@ public final class PositionIndexBuffer implements WriterMemoryPool.MemoryOwner, 
     }
 
     private EntryReader sortedInMemoryEntries() {
-        entries.sort(ORDER);
-        Iterator<Entry> iterator = entries.iterator();
+        Iterator<Entry> iterator = sortedEntries().iterator();
         return () -> iterator.hasNext() ? iterator.next() : null;
+    }
+
+    private List<Entry> sortedEntries() {
+        if (entries.size() >= MIN_RADIX_ENTRIES && entries.get(0).key.length == RADIX_KEY_BYTES) {
+            for (int i = 1; i < entries.size(); i++) {
+                if (ORDER.compare(entries.get(i - 1), entries.get(i)) > 0) {
+                    return radixSort();
+                }
+            }
+            return entries;
+        }
+        entries.sort(ORDER);
+        return entries;
+    }
+
+    private List<Entry> radixSort() {
+        int[] counts = new int[RADIX_KEY_BYTES * 256];
+        for (Entry entry : entries) {
+            if (entry.key.length != RADIX_KEY_BYTES) {
+                entries.sort(ORDER);
+                return entries;
+            }
+            for (int i = 0; i < RADIX_KEY_BYTES; i++) {
+                counts[i * 256 + (entry.key[i] & 0xff)]++;
+            }
+        }
+
+        // Stable passes from the last byte to the first preserve unsigned lexicographic order.
+        List<Entry> source = entries;
+        List<Entry> target = Arrays.asList(new Entry[entries.size()]);
+        for (int i = RADIX_KEY_BYTES - 1; i >= 0; i--) {
+            int base = i * 256;
+            if (counts[base + (source.get(0).key[i] & 0xff)] == source.size()) {
+                continue;
+            }
+            int next = 0;
+            for (int bin = base; bin < base + 256; bin++) {
+                int size = counts[bin];
+                counts[bin] = next;
+                next += size;
+            }
+            for (Entry entry : source) {
+                target.set(counts[base + (entry.key[i] & 0xff)]++, entry);
+            }
+            List<Entry> swap = source;
+            source = target;
+            target = swap;
+        }
+
+        // Rewrites and tombstones can arrive out of offset order for the same key.
+        for (int start = 0; start < source.size(); ) {
+            int end = start + 1;
+            while (end < source.size()
+                    && Arrays.equals(source.get(start).key, source.get(end).key)) {
+                end++;
+            }
+            if (end > start + 1) {
+                source.subList(start, end).sort(ORDER);
+            }
+            start = end;
+        }
+        return source;
     }
 
     /** Only deletes and positions superseded by a rewrite may precede a key's last entry. */
