@@ -3,7 +3,9 @@
 
 # Paimon 主键表的维护开销对比实验
 
-> **实验进度**　分支基于 Apache Fluss `upstream/main` 的 [`fca47be09`][f-rev]。C1 已通过多轮快照可见性和合并后再次更新的集成测试，详见[实施计划与验收记录](../../plan/fluss-paimon-append-table-dv-implementation-plan.md)。三组端到端性能尚未实测。首轮实验固定 Leader，关闭位置索引 Checkpoint，截断索引 Manifest 历史，不测切主和恢复。历史估算见[文件级模型数据](compaction-model.md)。
+[用相同 Flink Source 复测的订单实验](flink-orders/README.md)提供原型复现步骤、逐批 CPU 和文件流量、快照扫描记录及离线汇总脚本。
+
+> **实验进度**　分支基于 Apache Fluss `upstream/main` 的 [`fca47be09`][f-rev]。C1 已通过多轮快照可见性和合并后再次更新的集成测试，详见[实施计划与验收记录](../../plan/fluss-paimon-append-table-dv-implementation-plan.md)。首轮实验固定 Leader，关闭位置索引 Checkpoint，截断索引 Manifest 历史，不测切主和恢复。历史估算见[文件级模型数据](compaction-model.md)。
 >
 > **核心问题**　直接使用 Paimon 主键表，和引入 Fluss 维护主键、将数据写入开启 DV 的 Paimon Append Table，哪条路径处理同一批更新的总成本更低？行宽、更新分布和读写比例如何影响结果？
 

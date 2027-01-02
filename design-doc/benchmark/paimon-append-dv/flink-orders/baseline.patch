@@ -1,0 +1,1173 @@
+--- a/fluss-client/src/main/java/org/apache/fluss/client/table/writer/UpsertWriterImpl.java
++++ b/fluss-client/src/main/java/org/apache/fluss/client/table/writer/UpsertWriterImpl.java
+@@ -24 +23,0 @@
+-import org.apache.fluss.metadata.ChangelogImage;
+@@ -26 +24,0 @@
+-import org.apache.fluss.metadata.LogFormat;
+@@ -31 +28,0 @@
+-import org.apache.fluss.record.ArrowUpsertBatch;
+@@ -59 +55,0 @@
+-    private final boolean arrowUpserts;
+@@ -96,16 +91,0 @@
+-        this.arrowUpserts =
+-                targetColumns == null
+-                        && mergeMode == MergeMode.DEFAULT
+-                        && kvFormat == KvFormat.COMPACTED
+-                        && tableInfo.getTableConfig().getLogFormat() == LogFormat.ARROW
+-                        && tableInfo.getTableConfig().getChangelogImage() == ChangelogImage.WAL
+-                        && Boolean.parseBoolean(
+-                                tableInfo
+-                                        .getCustomProperties()
+-                                        .toMap()
+-                                        .get(ArrowUpsertBatch.OFFSET_ONLY_OPTION))
+-                        && Boolean.parseBoolean(
+-                                tableInfo
+-                                        .getCustomProperties()
+-                                        .toMap()
+-                                        .get(ArrowUpsertBatch.OPTION));
+@@ -212,6 +191,0 @@
+-        if (arrowUpserts) {
+-            return sendWithResult(
+-                    WriteRecord.forArrowUpsert(
+-                            tableInfo, getPhysicalPath(row), row, key, bucketKey),
+-                    UpsertResult::new);
+-        }
+--- a/fluss-client/src/main/java/org/apache/fluss/client/tiering/TieringCommitter.java
++++ b/fluss-client/src/main/java/org/apache/fluss/client/tiering/TieringCommitter.java
+@@ -323 +323 @@
+-            base = loadPositionIndexDeltaBase(admin, tableId, store, baseSnapshotId);
++            base = loadPositionIndexDeltaBase(tableId, store, baseSnapshotId);
+@@ -454,3 +454,2 @@
+-    /** Reads the file ID high-water mark of the exact snapshot used to plan a tiering round. */
+-    public static PositionIndexDeltaBase loadPositionIndexDeltaBase(
+-            Admin admin, long tableId, PositionIndexStore store, @Nullable Long baseSnapshotId)
++    private PositionIndexDeltaBase loadPositionIndexDeltaBase(
++            long tableId, PositionIndexStore store, @Nullable Long baseSnapshotId)
+--- a/fluss-client/src/main/java/org/apache/fluss/client/write/KvWriteBatch.java
++++ b/fluss-client/src/main/java/org/apache/fluss/client/write/KvWriteBatch.java
+@@ -31 +30,0 @@
+-import org.apache.fluss.row.arrow.ArrowWriter;
+@@ -58,4 +57 @@
+-    @Nullable private final ArrowWriter arrowWriter;
+-    private final long writerEpoch;
+-
+-    /** Creates a KV batch. Only full-row Arrow upserts borrow a pooled column writer. */
++
+@@ -75,2 +71 @@
+-            long createdMs,
+-            @Nullable ArrowWriter arrowWriter) {
++            long createdMs) {
+@@ -83 +78 @@
+-                arrowWriter == null ? WriteFormat.fromKvFormat(kvFormat) : WriteFormat.ARROW_KV,
++                WriteFormat.fromKvFormat(kvFormat),
+@@ -86,2 +80,0 @@
+-        this.arrowWriter = arrowWriter;
+-        this.writerEpoch = arrowWriter == null ? 0 : arrowWriter.getEpoch();
+@@ -131,9 +123,0 @@
+-        if (arrowWriter != null) {
+-            if (isClosed() || arrowWriter.isFull()) {
+-                return false;
+-            }
+-            arrowWriter.writeRow(checkNotNull(writeRecord.getRow()));
+-            callbacks.add(callback);
+-            recordCount++;
+-            return true;
+-        }
+@@ -170,2 +153,0 @@
+-        checkArgument(
+-                arrowWriter == null || isClosed(), "Close the Arrow KV batch before sending it.");
+@@ -181,10 +162,0 @@
+-        if (arrowWriter != null && !recordsBuilder.isClosed()) {
+-            try {
+-                recordsBuilder.writeArrowBatch(arrowWriter);
+-            } catch (IOException | RuntimeException e) {
+-                recordsBuilder.abort();
+-                throw e;
+-            } finally {
+-                arrowWriter.recycle(writerEpoch);
+-            }
+-        }
+@@ -202,3 +174 @@
+-        return arrowWriter != null && !isClosed()
+-                ? recordsBuilder.getSizeInBytes() + arrowWriter.estimatedSizeInBytes()
+-                : recordsBuilder.getSizeInBytes();
++        return recordsBuilder.getSizeInBytes();
+@@ -229,3 +198,0 @@
+-        if (arrowWriter != null && !isClosed()) {
+-            arrowWriter.recycle(writerEpoch);
+-        }
+--- a/fluss-client/src/main/java/org/apache/fluss/client/write/RecordAccumulator.java
++++ b/fluss-client/src/main/java/org/apache/fluss/client/write/RecordAccumulator.java
+@@ -805,2 +805 @@
+-        if (writeRecord.getWriteFormat() == WriteFormat.ARROW_LOG
+-                || writeRecord.getWriteFormat() == WriteFormat.ARROW_KV) {
++        if (writeRecord.getWriteFormat() == WriteFormat.ARROW_LOG) {
+@@ -1307 +1305,0 @@
+-            case ARROW_KV:
+@@ -1323,9 +1321 @@
+-                        clock.milliseconds(),
+-                        writeFormat == WriteFormat.ARROW_KV
+-                                ? arrowWriterPool.getOrCreateWriter(
+-                                        tableInfo.getTableId(),
+-                                        schemaId,
+-                                        writeLimit,
+-                                        tableInfo.getRowType(),
+-                                        tableInfo.getTableConfig().getArrowCompressionInfo())
+-                                : null);
++                        clock.milliseconds());
+--- a/fluss-client/src/main/java/org/apache/fluss/client/write/WriteFormat.java
++++ b/fluss-client/src/main/java/org/apache/fluss/client/write/WriteFormat.java
+@@ -29 +28,0 @@
+-    ARROW_KV(false),
+@@ -52 +50,0 @@
+-            case ARROW_KV:
+--- a/fluss-client/src/main/java/org/apache/fluss/client/write/WriteRecord.java
++++ b/fluss-client/src/main/java/org/apache/fluss/client/write/WriteRecord.java
+@@ -218,23 +217,0 @@
+-    /**
+-     * Full-row upsert for the offset-only benchmark. The key is projected from Arrow on receipt.
+-     */
+-    public static WriteRecord forArrowUpsert(
+-            TableInfo tableInfo,
+-            PhysicalTablePath tablePath,
+-            InternalRow row,
+-            byte[] key,
+-            byte[] bucketKey) {
+-        return new WriteRecord(
+-                tableInfo,
+-                tablePath,
+-                key,
+-                bucketKey,
+-                row,
+-                WriteFormat.ARROW_KV,
+-                null,
+-                -1,
+-                MergeMode.DEFAULT,
+-                null,
+-                null);
+-    }
+-
+--- a/fluss-client/src/test/java/org/apache/fluss/client/utils/ClientRpcMessageUtilsTest.java
++++ b/fluss-client/src/test/java/org/apache/fluss/client/utils/ClientRpcMessageUtilsTest.java
+@@ -575,2 +575 @@
+-                System.currentTimeMillis(),
+-                null);
++                System.currentTimeMillis());
+--- a/fluss-client/src/test/java/org/apache/fluss/client/write/KvWriteBatchTest.java
++++ b/fluss-client/src/test/java/org/apache/fluss/client/write/KvWriteBatchTest.java
+@@ -237,2 +237 @@
+-                System.currentTimeMillis(),
+-                null);
++                System.currentTimeMillis());
+@@ -337,2 +336 @@
+-                System.currentTimeMillis(),
+-                null);
++                System.currentTimeMillis());
+--- a/fluss-common/src/main/java/org/apache/fluss/lake/deletionvectors/FilePos.java
++++ b/fluss-common/src/main/java/org/apache/fluss/lake/deletionvectors/FilePos.java
+@@ -22 +21,0 @@
+-import org.apache.fluss.memory.OutputView;
+@@ -64,6 +62,0 @@
+-        encode(fileId, rowPosition, out);
+-        return out.getSharedBuffer();
+-    }
+-
+-    /** Encodes a position into a caller-owned buffer. */
+-    public static void encode(long fileId, long rowPosition, OutputView out) throws IOException {
+@@ -71,0 +65 @@
++        return out.getSharedBuffer();
+--- a/fluss-common/src/main/java/org/apache/fluss/lake/deletionvectors/index/FlussPositionIndexStore.java
++++ b/fluss-common/src/main/java/org/apache/fluss/lake/deletionvectors/index/FlussPositionIndexStore.java
+@@ -80,10 +79,0 @@
+-        return stageBucket(bucket, baseSnapshotId, -1L);
+-    }
+-
+-    /**
+-     * Stages local file IDs relative to the first ID reserved for this bucket, or leaves them for
+-     * the committer to assign when {@code firstFileId} is -1. For reserved IDs, register each file
+-     * before writing its positions.
+-     */
+-    public StagedBucketWriter stageBucket(TableBucket bucket, long baseSnapshotId, long firstFileId)
+-            throws IOException {
+@@ -95 +84,0 @@
+-                firstFileId,
+--- a/fluss-common/src/main/java/org/apache/fluss/lake/deletionvectors/index/FsIndexDeltaWriter.java
++++ b/fluss-common/src/main/java/org/apache/fluss/lake/deletionvectors/index/FsIndexDeltaWriter.java
+@@ -21,2 +20,0 @@
+-import org.apache.fluss.fs.FSDataInputStream;
+-import org.apache.fluss.fs.FSDataOutputStream;
+@@ -31 +28,0 @@
+-import org.apache.fluss.utils.IOUtils;
+@@ -53 +49,0 @@
+-import static org.apache.fluss.lake.deletionvectors.index.IndexLayout.ASSIGNED_FILE_IDS_VERSION;
+@@ -70,4 +65,0 @@
+-    private final long baseMaxFileId;
+-
+-    @GuardedBy("lock")
+-    private final Set<Long> addedFileIds = new HashSet<>();
+@@ -103 +94,0 @@
+-        this.baseMaxFileId = maxFileId;
+@@ -110 +100,0 @@
+-        boolean assigned = staged.getFormatVersion() == ASSIGNED_FILE_IDS_VERSION;
+@@ -112 +102 @@
+-                assigned || staged.getFormatVersion() == STAGED_FORMAT_VERSION,
++                staged.getFormatVersion() == STAGED_FORMAT_VERSION,
+@@ -129,11 +119,3 @@
+-                // Buckets can finish in a different order from their reservations.
+-                long id = assigned ? f.getKey() : Math.incrementExact(maxFileId);
+-                checkArgument(
+-                        id > baseMaxFileId && addedFileIds.add(id),
+-                        "Position index file ID %s is already in use.",
+-                        id);
+-                maxFileId = Math.max(maxFileId, id);
+-                if (!assigned) {
+-                    newIds.put(f.getKey(), id);
+-                }
+-                addedFiles.put(id, f.getValue());
++                maxFileId = Math.incrementExact(maxFileId);
++                newIds.put(f.getKey(), maxFileId);
++                addedFiles.put(maxFileId, f.getValue());
+@@ -194 +176 @@
+-    /** Publishes the staged SSTs, remapping local IDs only when necessary. */
++    /** Rewrites the staged SSTs of a part into the delta, with the new file ids. */
+@@ -202,18 +183,0 @@
+-        if (staged.getFormatVersion() == ASSIGNED_FILE_IDS_VERSION) {
+-            // Keep the stage intact until the commit succeeds. Copy the bytes, including
+-            // tombstones, without opening a RocksDB iterator or building a second SST.
+-            for (SstFileEntry file : staged.getSsts()) {
+-                FsPath src = new FsPath(source, file.getFileName());
+-                FsPath dst = new FsPath(target, file.getFileName());
+-                try (FSDataInputStream in = src.getFileSystem().open(src);
+-                        FSDataOutputStream out =
+-                                dst.getFileSystem()
+-                                        .create(dst, FileSystem.WriteMode.NO_OVERWRITE)) {
+-                    IOUtils.copyBytes(in, out, false);
+-                    if (out.getPos() != file.getFileSize()) {
+-                        throw new IOException("Unexpected staged SST length for " + src);
+-                    }
+-                }
+-            }
+-            return staged.getSsts();
+-        }
+--- a/fluss-common/src/main/java/org/apache/fluss/lake/deletionvectors/index/FsStagedBucketWriter.java
++++ b/fluss-common/src/main/java/org/apache/fluss/lake/deletionvectors/index/FsStagedBucketWriter.java
+@@ -34 +33,0 @@
+-import static org.apache.fluss.lake.deletionvectors.index.IndexLayout.ASSIGNED_FILE_IDS_VERSION;
+@@ -38 +37,4 @@
+-/** Writes a staged bucket part with either local or already assigned file IDs. */
++/**
++ * Writes a staged bucket part. Deletes are stored as empty values, which no encoded position is,
++ * because publishing reads the staged SSTs back and RocksDB's SST reader skips tombstones.
++ */
+@@ -45 +46,0 @@
+-    private final long firstFileId;
+@@ -49 +49,0 @@
+-    private long lastCheckedFileId = -1L;
+@@ -52,6 +52 @@
+-            TableBucket bucket,
+-            long baseSnapshotId,
+-            long stageId,
+-            long firstFileId,
+-            File localDir,
+-            FsPath dir) {
++            TableBucket bucket, long baseSnapshotId, long stageId, File localDir, FsPath dir) {
+@@ -61 +55,0 @@
+-        this.firstFileId = firstFileId;
+@@ -67,12 +61 @@
+-        if (firstFileId >= 0) {
+-            long id = Math.addExact(firstFileId, pos.getFileId());
+-            // The committer will not iterate this SST. Validate each reference here,
+-            // avoiding a map lookup for successive positions in the same file.
+-            if (id < firstFileId || (id != lastCheckedFileId && !files.containsKey(id))) {
+-                throw new IOException("Position index file ID " + id + " has no data file.");
+-            }
+-            lastCheckedFileId = id;
+-            ssts.putPosition(key, id, pos.getRowPosition());
+-        } else {
+-            ssts.put(key, pos.encode());
+-        }
++        ssts.put(key, pos.encode());
+@@ -83,6 +66 @@
+-        if (firstFileId >= 0) {
+-            ssts.delete(key);
+-        } else {
+-            // The SST iterator used to remap local IDs skips tombstones.
+-            ssts.put(key, DELETED);
+-        }
++        ssts.put(key, DELETED);
+@@ -93,4 +70,0 @@
+-        if (firstFileId >= 0) {
+-            checkArgument(fileId >= 0, "Negative local file ID %s.", fileId);
+-            fileId = Math.addExact(firstFileId, fileId);
+-        }
+@@ -115 +89 @@
+-                firstFileId >= 0 ? ASSIGNED_FILE_IDS_VERSION : STAGED_FORMAT_VERSION,
++                STAGED_FORMAT_VERSION,
+--- a/fluss-common/src/main/java/org/apache/fluss/lake/deletionvectors/index/IndexLayout.java
++++ b/fluss-common/src/main/java/org/apache/fluss/lake/deletionvectors/index/IndexLayout.java
+@@ -50,2 +49,0 @@
+-    // SSTs already contain table-wide file IDs and RocksDB tombstones.
+-    static final int ASSIGNED_FILE_IDS_VERSION = 2;
+--- a/fluss-common/src/main/java/org/apache/fluss/lake/deletionvectors/index/PositionIndexBuffer.java
++++ b/fluss-common/src/main/java/org/apache/fluss/lake/deletionvectors/index/PositionIndexBuffer.java
+@@ -63,6 +62,0 @@
+-    // A single BIGINT primary key occupies 16 bytes in the binary row encoding.
+-    private static final int RADIX_KEY_BYTES = 16;
+-    private static final int MIN_RADIX_ENTRIES = 4096;
+-    // One scratch reference per entry and a 256-bin histogram per byte, amortized over a run.
+-    private static final int RADIX_OVERHEAD =
+-            Long.BYTES + RADIX_KEY_BYTES * 256 * Integer.BYTES / MIN_RADIX_ENTRIES;
+@@ -139,3 +132,0 @@
+-        if (key.length == RADIX_KEY_BYTES) {
+-            bytes += RADIX_OVERHEAD;
+-        }
+@@ -226 +217,2 @@
+-        Iterator<Entry> iterator = sortedEntries().iterator();
++        entries.sort(ORDER);
++        Iterator<Entry> iterator = entries.iterator();
+@@ -228,62 +219,0 @@
+-    }
+-
+-    private List<Entry> sortedEntries() {
+-        if (entries.size() >= MIN_RADIX_ENTRIES && entries.get(0).key.length == RADIX_KEY_BYTES) {
+-            for (int i = 1; i < entries.size(); i++) {
+-                if (ORDER.compare(entries.get(i - 1), entries.get(i)) > 0) {
+-                    return radixSort();
+-                }
+-            }
+-            return entries;
+-        }
+-        entries.sort(ORDER);
+-        return entries;
+-    }
+-
+-    private List<Entry> radixSort() {
+-        int[] counts = new int[RADIX_KEY_BYTES * 256];
+-        for (Entry entry : entries) {
+-            if (entry.key.length != RADIX_KEY_BYTES) {
+-                entries.sort(ORDER);
+-                return entries;
+-            }
+-            for (int i = 0; i < RADIX_KEY_BYTES; i++) {
+-                counts[i * 256 + (entry.key[i] & 0xff)]++;
+-            }
+-        }
+-
+-        // Stable passes from the last byte to the first preserve unsigned lexicographic order.
+-        List<Entry> source = entries;
+-        List<Entry> target = Arrays.asList(new Entry[entries.size()]);
+-        for (int i = RADIX_KEY_BYTES - 1; i >= 0; i--) {
+-            int base = i * 256;
+-            if (counts[base + (source.get(0).key[i] & 0xff)] == source.size()) {
+-                continue;
+-            }
+-            int next = 0;
+-            for (int bin = base; bin < base + 256; bin++) {
+-                int size = counts[bin];
+-                counts[bin] = next;
+-                next += size;
+-            }
+-            for (Entry entry : source) {
+-                target.set(counts[base + (entry.key[i] & 0xff)]++, entry);
+-            }
+-            List<Entry> swap = source;
+-            source = target;
+-            target = swap;
+-        }
+-
+-        // Rewrites and tombstones can arrive out of offset order for the same key.
+-        for (int start = 0; start < source.size(); ) {
+-            int end = start + 1;
+-            while (end < source.size()
+-                    && Arrays.equals(source.get(start).key, source.get(end).key)) {
+-                end++;
+-            }
+-            if (end > start + 1) {
+-                source.subList(start, end).sort(ORDER);
+-            }
+-            start = end;
+-        }
+-        return source;
+--- a/fluss-common/src/main/java/org/apache/fluss/lake/deletionvectors/index/PositionIndexStore.java
++++ b/fluss-common/src/main/java/org/apache/fluss/lake/deletionvectors/index/PositionIndexStore.java
+@@ -140 +140 @@
+-     * #addFile} maps to data files. Table-wide IDs can be assigned at staging or publication.
++     * #addFile} maps to data files, and which the delta renumbers when it publishes the part.
+@@ -268,2 +268,2 @@
+-         * above the largest file id in the base snapshot. It can be called concurrently for
+-         * different buckets. The staged part is kept, so another delta can publish it too.
++         * above the largest file id so far. It can be called concurrently for different buckets.
++         * The staged part is kept, so another delta can publish it too.
+--- a/fluss-common/src/main/java/org/apache/fluss/lake/deletionvectors/index/RollingSstWriter.java
++++ b/fluss-common/src/main/java/org/apache/fluss/lake/deletionvectors/index/RollingSstWriter.java
+@@ -23 +22,0 @@
+-import org.apache.fluss.lake.deletionvectors.FilePos;
+@@ -25 +23,0 @@
+-import org.apache.fluss.memory.MemorySegmentOutputView;
+@@ -39 +36,0 @@
+-import java.nio.ByteBuffer;
+@@ -60,4 +56,0 @@
+-    private static final int KEY_BUFFER_BYTES = 16;
+-    // Two unsigned varlongs, at most ten bytes each.
+-    private static final int POSITION_BUFFER_BYTES = 20;
+-
+@@ -68,5 +60,0 @@
+-
+-    private final MemorySegmentOutputView position =
+-            new MemorySegmentOutputView(POSITION_BUFFER_BYTES);
+-    @Nullable private ByteBuffer keyBuffer;
+-    @Nullable private ByteBuffer valueBuffer;
+@@ -92,26 +79,0 @@
+-    }
+-
+-    void putPosition(byte[] key, long fileId, long rowPosition) throws IOException {
+-        if (key.length > KEY_BUFFER_BYTES) {
+-            put(key, new FilePos(fileId, rowPosition).encode());
+-            return;
+-        }
+-        // RocksDB consumes both buffers during put. Reuse them across calls and file rolls.
+-        if (keyBuffer == null) {
+-            keyBuffer = ByteBuffer.allocateDirect(KEY_BUFFER_BYTES);
+-            valueBuffer = ByteBuffer.allocateDirect(POSITION_BUFFER_BYTES);
+-        }
+-        keyBuffer.clear();
+-        keyBuffer.put(key);
+-        keyBuffer.flip();
+-        position.setPosition(0);
+-        FilePos.encode(fileId, rowPosition, position);
+-        valueBuffer.clear();
+-        valueBuffer.put(position.getSharedBuffer(), 0, position.getPosition());
+-        valueBuffer.flip();
+-        try {
+-            current(key).put(keyBuffer, valueBuffer);
+-        } catch (RocksDBException e) {
+-            throw new IOException("Failed to write an index SST in " + localDir, e);
+-        }
+-        afterWrite(key);
+--- a/fluss-common/src/main/java/org/apache/fluss/lake/writer/WriterInitContext.java
++++ b/fluss-common/src/main/java/org/apache/fluss/lake/writer/WriterInitContext.java
+@@ -20 +19,0 @@
+-import org.apache.fluss.annotation.Internal;
+@@ -28,2 +26,0 @@
+-
+-import java.io.IOException;
+@@ -131,9 +127,0 @@
+-     * Reserves consecutive position index file IDs for this split. Returns the first ID, or -1 when
+-     * the committer assigns IDs. A zero count checks support without allocating IDs.
+-     */
+-    @Internal
+-    default long reserveFileIds(int count) throws IOException {
+-        return -1L;
+-    }
+-
+-    /**
+--- a/fluss-common/src/main/java/org/apache/fluss/record/DefaultKvRecordBatch.java
++++ b/fluss-common/src/main/java/org/apache/fluss/record/DefaultKvRecordBatch.java
+@@ -62 +62 @@
+- * | Unused (2-7) | Arrow upserts (1) | Has MutationType (0)
++ * | Unused (1-7) | Has MutationType (0)
+@@ -94,2 +93,0 @@
+-    static final byte ARROW_UPSERT_FLAG = 0x02;
+-
+@@ -182,6 +179,0 @@
+-    /** Whether the KV body is a full-row Arrow IPC batch for the offset-only benchmark. */
+-    @Internal
+-    public boolean isArrowUpsert() {
+-        return (segment.get(position + ATTRIBUTES_OFFSET) & ARROW_UPSERT_FLAG) != 0;
+-    }
+-
+@@ -198,3 +189,0 @@
+-        if (isArrowUpsert()) {
+-            throw new InvalidKvMutationException("Arrow upserts require the offset-only writer.");
+-        }
+--- a/fluss-common/src/main/java/org/apache/fluss/record/KvRecordBatchBuilder.java
++++ b/fluss-common/src/main/java/org/apache/fluss/record/KvRecordBatchBuilder.java
+@@ -28 +27,0 @@
+-import org.apache.fluss.row.arrow.ArrowWriter;
+@@ -66 +64,0 @@
+-    private boolean arrowBatch;
+@@ -255,17 +252,0 @@
+-    /** Serializes one full-row upsert IPC batch into an otherwise empty KV envelope. */
+-    @Internal
+-    public void writeArrowBatch(ArrowWriter writer) throws IOException {
+-        checkArgument(
+-                !aborted
+-                        && !isClosed
+-                        && currentRecordNumber == 0
+-                        && !hasMutationType
+-                        && writer.getRecordsCount() > 0,
+-                "Expected a fresh KV batch and non-empty Arrow data.");
+-        currentRecordNumber = writer.getRecordsCount();
+-        int reserved = ArrowUpsertBatch.reservedBytes(currentRecordNumber);
+-        pagedOutputView.write(new byte[reserved]);
+-        sizeInBytes += reserved + writer.serializeToOutputView(pagedOutputView);
+-        arrowBatch = true;
+-    }
+-
+@@ -273,3 +253,0 @@
+-        if (arrowBatch) {
+-            return DefaultKvRecordBatch.ARROW_UPSERT_FLAG;
+-        }
+--- a/fluss-common/src/test/java/org/apache/fluss/lake/deletionvectors/index/FlussPositionIndexStoreFormatTest.java
++++ b/fluss-common/src/test/java/org/apache/fluss/lake/deletionvectors/index/FlussPositionIndexStoreFormatTest.java
+@@ -148 +148 @@
+-                        3,
++                        2,
+@@ -156 +156 @@
+-                    .hasMessage("Unsupported staged position index part version: 3");
++                    .hasMessage("Unsupported staged position index part version: 2");
+--- a/fluss-common/src/test/java/org/apache/fluss/lake/deletionvectors/index/FlussPositionIndexStoreTest.java
++++ b/fluss-common/src/test/java/org/apache/fluss/lake/deletionvectors/index/FlussPositionIndexStoreTest.java
+@@ -99,58 +98,0 @@
+-    void testPublishReservedIdsOutOfOrder() throws Exception {
+-        StagedBucketDelta first;
+-        try (StagedBucketWriter writer = store.stageBucket(B0, BASE, 10L)) {
+-            // Local file 0 was compacted away before publication.
+-            writer.addFile(1, "replacement.parquet");
+-            writer.put(bytes("k1"), new FilePos(1, 2));
+-            writer.delete(bytes("k2"));
+-            first = writer.finish();
+-        }
+-        StagedBucketDelta second;
+-        try (StagedBucketWriter writer = store.stageBucket(B1, BASE, 12L)) {
+-            writer.addFile(0, "b.parquet");
+-            writer.put(bytes("k3"), new FilePos(0, 3));
+-            second = writer.finish();
+-        }
+-        LakeIndexRegistration registration = writeDelta(BASE, 9, second, first);
+-        assertThat(registration.getMaxFileId()).isEqualTo(12L);
+-        assertThat(addedFiles(register(registration), B0, B1))
+-                .containsOnly(entry(11L, "replacement.parquet"), entry(12L, "b.parquet"));
+-        try (LocalBucketDelta data = store.downloadBucket(register(registration), B0, dl())) {
+-            Path sst = Paths.get(data.getLocalSsts().get(0));
+-            assertThat(Files.readAllBytes(sst))
+-                    .isEqualTo(Files.readAllBytes(stageDir(first).resolve("sst_0.sst")));
+-            assertThat(readSst(sst)).containsExactly("k1=" + new FilePos(11, 2));
+-            assertThat(deletions(sst)).isOne();
+-        }
+-    }
+-
+-    @Test
+-    void testReservedPositionRequiresARegisteredFile() throws Exception {
+-        try (StagedBucketWriter writer = store.stageBucket(B0, BASE, 10L)) {
+-            writer.addFile(0, "a.parquet");
+-            assertThatThrownBy(() -> writer.put(bytes("k"), new FilePos(1, 0)))
+-                    .isInstanceOf(IOException.class)
+-                    .hasMessageContaining("has no data file");
+-        }
+-    }
+-
+-    @Test
+-    void testRejectReservedIdsAlreadyInUse() throws Exception {
+-        StagedBucketDelta first;
+-        StagedBucketDelta second;
+-        try (StagedBucketWriter a = store.stageBucket(B0, BASE, 10L);
+-                StagedBucketWriter b = store.stageBucket(B1, BASE, 10L)) {
+-            a.addFile(0, "a.parquet");
+-            b.addFile(0, "b.parquet");
+-            first = a.finish();
+-            second = b.finish();
+-        }
+-        assertThatThrownBy(() -> writeDelta(BASE, 10, first))
+-                .isInstanceOf(IllegalArgumentException.class)
+-                .hasMessageContaining("already in use");
+-        assertThatThrownBy(() -> writeDelta(BASE, 9, first, second))
+-                .isInstanceOf(IllegalArgumentException.class)
+-                .hasMessageContaining("already in use");
+-    }
+-
+-    @Test
+--- a/fluss-common/src/test/java/org/apache/fluss/lake/deletionvectors/index/PositionIndexBufferTest.java
++++ b/fluss-common/src/test/java/org/apache/fluss/lake/deletionvectors/index/PositionIndexBufferTest.java
+@@ -36 +35,0 @@
+-import java.nio.ByteBuffer;
+@@ -85,63 +83,0 @@
+-        }
+-    }
+-
+-    @ParameterizedTest
+-    @ValueSource(booleans = {false, true})
+-    void testFixedWidthKeysWithDeletesAndRewrites(boolean spill) throws IOException {
+-        pool = new WriterMemoryPool(2 << 20);
+-        try (PositionIndexBuffer buffer = new PositionIndexBuffer(pool, tempDir)) {
+-            int old = buffer.addFile("old");
+-            int live = buffer.addFile("live");
+-            int count = 8192;
+-            List<Tuple> expected = new ArrayList<>();
+-            for (int i = 0; i < count; i++) {
+-                // Permute both the high and low bytes, including values above 127.
+-                int value = (i * 257) % count;
+-                buffer.add(fixedKey(value), value, live, value);
+-                expected.add(tuple(fixedKey(i), new FilePos(live, i)));
+-            }
+-            if (spill) {
+-                buffer.spill();
+-            }
+-            buffer.add(fixedKey(255), -1, -1, -1);
+-            buffer.add(fixedKey(count), PositionIndexBuffer.REWRITTEN_APPEND_OFFSET, live, count);
+-            buffer.add(fixedKey(count), 42, old, 0);
+-            buffer.markFileRewritten(old);
+-            expected.add(tuple(fixedKey(count), new FilePos(live, count)));
+-
+-            buffer.writeTo(writer);
+-            assertThat(writer.entries).containsExactlyElementsOf(expected);
+-        }
+-    }
+-
+-    @ParameterizedTest
+-    @ValueSource(booleans = {false, true})
+-    void testDuplicateInLargeRun(boolean mixedWidths) throws IOException {
+-        pool = new WriterMemoryPool(2 << 20);
+-        try (PositionIndexBuffer buffer = new PositionIndexBuffer(pool, tempDir)) {
+-            int file = buffer.addFile("data");
+-            for (int i = 4096; i > 0; i--) {
+-                buffer.add(fixedKey(i), i, file, i);
+-            }
+-            byte[] first = mixedWidths ? key(0) : fixedKey(0);
+-            buffer.add(first, 0, file, 0);
+-            buffer.add(fixedKey(1), 7, file, 7);
+-            assertThatThrownBy(() -> buffer.writeTo(writer))
+-                    .isInstanceOf(DuplicatePrimaryKeyException.class)
+-                    .hasMessage("Duplicate live key at offsets 1 and 7");
+-            assertThat(writer.entries).containsExactly(tuple(first, new FilePos(file, 0)));
+-        }
+-    }
+-
+-    @Test
+-    void testOrderedRunStillChecksDuplicates() throws IOException {
+-        pool = new WriterMemoryPool(2 << 20);
+-        try (PositionIndexBuffer buffer = new PositionIndexBuffer(pool, tempDir)) {
+-            int file = buffer.addFile("data");
+-            for (int i = 0; i < 4096; i++) {
+-                buffer.add(fixedKey(i), i, file, i);
+-            }
+-            buffer.add(fixedKey(4095), 4096, file, 4096);
+-            assertThatThrownBy(() -> buffer.writeTo(writer))
+-                    .isInstanceOf(DuplicatePrimaryKeyException.class)
+-                    .hasMessage("Duplicate live key at offsets 4095 and 4096");
+@@ -232,5 +167,0 @@
+-    private static byte[] fixedKey(int value) {
+-        // A third varying byte exercises an odd number of radix passes.
+-        return ByteBuffer.allocate(16).putInt(8, value).put(15, (byte) (value * 63)).array();
+-    }
+-
+--- a/fluss-common/src/test/java/org/apache/fluss/lake/deletionvectors/index/RollingSstWriterTest.java
++++ b/fluss-common/src/test/java/org/apache/fluss/lake/deletionvectors/index/RollingSstWriterTest.java
+@@ -94,35 +93,0 @@
+-    void testPositionEncodingAcrossFileRolls() throws Exception {
+-        File localDir = Files.createDirectories(tempDir.resolve("local")).toFile();
+-        Path remote = tempDir.resolve("remote");
+-        byte[][] keys = {
+-            bytes("a"), bytes("b123456789abcdef"), bytes("c123456789abcdef0"), bytes("d")
+-        };
+-        long[] values = {Long.MAX_VALUE, 128, 16384, 0};
+-        try (RollingSstWriter writer =
+-                new RollingSstWriter(localDir, new FsPath(remote.toUri()), 2)) {
+-            for (int i = 0; i < keys.length; i++) {
+-                writer.putPosition(keys[i], values[i], values[keys.length - i - 1]);
+-            }
+-            int row = 0;
+-            for (SstFileEntry file : writer.finish()) {
+-                try (Options options = new Options();
+-                        SstFileReader reader = new SstFileReader(options);
+-                        ReadOptions read = new ReadOptions()) {
+-                    reader.open(remote.resolve(file.getFileName()).toString());
+-                    try (SstFileReaderIterator it = reader.newIterator(read)) {
+-                        for (it.seekToFirst(); it.isValid(); it.next()) {
+-                            assertThat(it.key()).isEqualTo(keys[row]);
+-                            assertThat(it.value())
+-                                    .isEqualTo(
+-                                            new FilePos(values[row], values[keys.length - row - 1])
+-                                                    .encode());
+-                            row++;
+-                        }
+-                    }
+-                }
+-            }
+-            assertThat(row).isEqualTo(keys.length);
+-        }
+-    }
+-
+-    @Test
+--- a/fluss-flink/fluss-flink-common/src/main/java/org/apache/fluss/flink/tiering/source/TieringSource.java
++++ b/fluss-flink/fluss-flink-common/src/main/java/org/apache/fluss/flink/tiering/source/TieringSource.java
+@@ -153,2 +153 @@
+-                getLakeTieringIoTmpDirs(lakeTieringConfig, sourceReaderContext.getConfiguration()),
+-                new FileIdRequester(sourceReaderContext::sendSourceEventToCoordinator));
++                getLakeTieringIoTmpDirs(lakeTieringConfig, sourceReaderContext.getConfiguration()));
+--- a/fluss-flink/fluss-flink-common/src/main/java/org/apache/fluss/flink/tiering/source/TieringSourceReader.java
++++ b/fluss-flink/fluss-flink-common/src/main/java/org/apache/fluss/flink/tiering/source/TieringSourceReader.java
+@@ -24 +23,0 @@
+-import org.apache.fluss.flink.tiering.event.FileIdRequest;
+@@ -57 +55,0 @@
+-    private final FileIdRequester fileIds;
+@@ -68,2 +66 @@
+-            String[] ioTmpDirs,
+-            FileIdRequester fileIds) {
++            String[] ioTmpDirs) {
+@@ -80,2 +77 @@
+-                        ioTmpDirs,
+-                        fileIds),
++                        ioTmpDirs),
+@@ -86 +81,0 @@
+-        this.fileIds = fileIds;
+@@ -98,2 +93 @@
+-            String[] ioTmpDirs,
+-            FileIdRequester fileIds) {
++            String[] ioTmpDirs) {
+@@ -111,2 +105 @@
+-                                lakeStorage,
+-                                fileIds),
++                                lakeStorage),
+@@ -148,3 +141 @@
+-        if (sourceEvent instanceof FileIdRequest.Response) {
+-            fileIds.complete((FileIdRequest.Response) sourceEvent);
+-        } else if (sourceEvent instanceof TieringReachMaxDurationEvent) {
++        if (sourceEvent instanceof TieringReachMaxDurationEvent) {
+@@ -162 +152,0 @@
+-        fileIds.close();
+--- a/fluss-flink/fluss-flink-common/src/main/java/org/apache/fluss/flink/tiering/source/TieringSplitReader.java
++++ b/fluss-flink/fluss-flink-common/src/main/java/org/apache/fluss/flink/tiering/source/TieringSplitReader.java
+@@ -147 +146,0 @@
+-    @Nullable private final FileIdRequester fileIds;
+@@ -161,3 +160 @@
+-            LakeStorage lakeStorage,
+-            @Nullable FileIdRequester fileIds) {
+-        this.fileIds = fileIds;
++            LakeStorage lakeStorage) {
+@@ -866,6 +863 @@
+-                withIndex ? writerMemoryPool : null) {
+-            @Override
+-            public long reserveFileIds(int count) throws IOException {
+-                return fileIds == null ? -1L : fileIds.reserve(split, count);
+-            }
+-        };
++                withIndex ? writerMemoryPool : null);
+--- a/fluss-flink/fluss-flink-common/src/main/java/org/apache/fluss/flink/tiering/source/enumerator/TieringSourceEnumerator.java
++++ b/fluss-flink/fluss-flink-common/src/main/java/org/apache/fluss/flink/tiering/source/enumerator/TieringSourceEnumerator.java
+@@ -26 +25,0 @@
+-import org.apache.fluss.client.tiering.TieringCommitter;
+@@ -35 +33,0 @@
+-import org.apache.fluss.flink.tiering.event.FileIdRequest;
+@@ -44,2 +41,0 @@
+-import org.apache.fluss.lake.deletionvectors.index.FlussPositionIndexStore;
+-import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.PositionIndexDeltaBase;
+@@ -49 +44,0 @@
+-import org.apache.fluss.metadata.DataLakeFormat;
+@@ -63 +57,0 @@
+-import org.apache.fluss.utils.FlussPaths;
+@@ -70 +63,0 @@
+-import org.apache.flink.api.java.tuple.Tuple2;
+@@ -344,8 +336,0 @@
+-        if (sourceEvent instanceof FileIdRequest) {
+-            FileIdRequest request = (FileIdRequest) sourceEvent;
+-            TieringTable table = tieringTables.get(request.getTableId());
+-            long first = closed || table == null ? -1L : table.reserveFileIds(request);
+-            context.sendEventToSourceReader(subtaskId, new FileIdRequest.Response(request, first));
+-            return;
+-        }
+-
+@@ -560 +545 @@
+-                        (plan, error) -> {
++                        (splits, error) -> {
+@@ -568 +553 @@
+-                            enqueueSplits(table, info, plan.f0, start, plan.f1);
++                            enqueueSplits(table, info, splits, start);
+@@ -572 +557 @@
+-                enqueueSplits(table, info, planTieringSplits(info), start, null);
++                enqueueSplits(table, info, planTieringSplits(info), start);
+@@ -585,2 +570 @@
+-    private Tuple2<List<TieringSplit>, PositionIndexDeltaBase> planSplitsForDeletionVectorTable(
+-            TableInfo table) throws Exception {
++    private List<TieringSplit> planSplitsForDeletionVectorTable(TableInfo table) throws Exception {
+@@ -592,21 +576,2 @@
+-            List<TieringSplit> splits =
+-                    splitGenerator.generateSplitsForDeletionVectorTable(
+-                            table, committer, lakeStorage);
+-            PositionIndexDeltaBase base = null;
+-            if (!splits.isEmpty()
+-                    && splits.get(0) instanceof TieringLogSplit
+-                    && table.getTableConfig().getDataLakeFormat().orElse(null)
+-                            == DataLakeFormat.PAIMON) {
+-                long snapshotId = splits.get(0).getBaseLakeSnapshotId();
+-                base =
+-                        snapshotId == TieringSplit.NO_LAKE_SNAPSHOT_ID
+-                                ? PositionIndexDeltaBase.EMPTY_LAKE
+-                                : TieringCommitter.loadPositionIndexDeltaBase(
+-                                        flussAdmin,
+-                                        table.getTableId(),
+-                                        new FlussPositionIndexStore(
+-                                                FlussPaths.remoteLakeTableSnapshotDir(
+-                                                        table, flussConf)),
+-                                        snapshotId);
+-            }
+-            return Tuple2.of(splits, base);
++            return splitGenerator.generateSplitsForDeletionVectorTable(
++                    table, committer, lakeStorage);
+@@ -644,5 +609 @@
+-            TieringTable table,
+-            TableInfo info,
+-            List<TieringSplit> splits,
+-            long start,
+-            @Nullable PositionIndexDeltaBase base) {
++            TieringTable table, TableInfo info, List<TieringSplit> splits, long start) {
+@@ -664,3 +625 @@
+-        List<TieringSplit> planned = populateTieringRoundMetadata(splits);
+-        table.startRound(planned.get(0).getTieringRoundTimestamp(), base);
+-        pendingSplits.addAll(planned);
++        pendingSplits.addAll(populateTieringRoundMetadata(splits));
+@@ -884,26 +842,0 @@
+-        @Nullable private PositionIndexDeltaBase fileIdBase;
+-        private long lastFileId;
+-        private long roundTimestamp;
+-
+-        void startRound(long timestamp, @Nullable PositionIndexDeltaBase base) {
+-            roundTimestamp = timestamp;
+-            fileIdBase = base;
+-            if (base != null) {
+-                lastFileId = base.getMaxFileId();
+-            }
+-        }
+-
+-        // All readers of this table share one counter on the coordinator thread.
+-        long reserveFileIds(FileIdRequest request) {
+-            int count = request.getCount();
+-            if (request.getTableId() != id
+-                    || fileIdBase == null
+-                    || !request.matches(fileIdBase.getSnapshotId(), roundTimestamp)
+-                    || count <= 0
+-                    || lastFileId > Long.MAX_VALUE - count) {
+-                return -1L;
+-            }
+-            long first = lastFileId + 1;
+-            lastFileId += count;
+-            return first;
+-        }
+--- a/fluss-flink/fluss-flink-common/src/test/java/org/apache/fluss/flink/tiering/source/TieringSourceReaderTest.java
++++ b/fluss-flink/fluss-flink-common/src/test/java/org/apache/fluss/flink/tiering/source/TieringSourceReaderTest.java
+@@ -132,2 +132 @@
+-                            new String[0],
+-                            new FileIdRequester(readerContext::sendSourceEventToCoordinator))) {
++                            new String[0])) {
+--- a/fluss-flink/fluss-flink-common/src/test/java/org/apache/fluss/flink/tiering/source/TieringSplitReaderDeletionVectorTest.java
++++ b/fluss-flink/fluss-flink-common/src/test/java/org/apache/fluss/flink/tiering/source/TieringSplitReaderDeletionVectorTest.java
+@@ -99,2 +99 @@
+-                        new TestingValuesLakeStorage(),
+-                        null);
++                        new TestingValuesLakeStorage());
+--- a/fluss-flink/fluss-flink-common/src/test/java/org/apache/fluss/flink/tiering/source/TieringSplitReaderTest.java
++++ b/fluss-flink/fluss-flink-common/src/test/java/org/apache/fluss/flink/tiering/source/TieringSplitReaderTest.java
+@@ -646,2 +646 @@
+-                new TestingValuesLakeStorage(),
+-                null);
++                new TestingValuesLakeStorage());
+--- a/fluss-lake/fluss-lake-paimon/src/main/java/org/apache/fluss/lake/paimon/tiering/PaimonDeletionVectorWriter.java
++++ b/fluss-lake/fluss-lake-paimon/src/main/java/org/apache/fluss/lake/paimon/tiering/PaimonDeletionVectorWriter.java
+@@ -25,0 +26 @@
++import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore;
+@@ -102 +102,0 @@
+-    @Nullable private final BucketCompactionPlanner planner;
+@@ -105 +105 @@
+-    private final FlussPositionIndexStore store;
++    private final PositionIndexStore store;
+@@ -119,4 +119 @@
+-            PaimonCatalogProvider provider,
+-            WriterInitContext context,
+-            @Nullable BucketCompactionPlanner planner)
+-            throws IOException {
++            PaimonCatalogProvider provider, WriterInitContext context) throws IOException {
+@@ -134 +131 @@
+-            return new PaimonDeletionVectorWriter(catalog, table, context, planner);
++            return new PaimonDeletionVectorWriter(catalog, table, context);
+@@ -145,6 +142 @@
+-    PaimonDeletionVectorWriter(
+-            Catalog catalog,
+-            FileStoreTable table,
+-            WriterInitContext context,
+-            @Nullable BucketCompactionPlanner planner) {
+-        this.planner = planner;
++    PaimonDeletionVectorWriter(Catalog catalog, FileStoreTable table, WriterInitContext context) {
+@@ -271,6 +262,0 @@
+-    private long deletedRowCount(String name) {
+-        DeletionVector vector =
+-                deletes == null ? null : deletes.deletionVectorOf(name).orElse(null);
+-        return vector == null ? 0 : vector.getCardinality();
+-    }
+-
+@@ -280,12 +265,0 @@
+-        if (planner != null) {
+-            restored =
+-                    planner.plan(
+-                            context.tableBucket(),
+-                            options,
+-                            restored,
+-                            appended,
+-                            this::deletedRowCount);
+-            if (restored.isEmpty()) {
+-                return new CompactResult();
+-            }
+-        }
+@@ -305 +279 @@
+-                        planner != null || options.forceRewriteAllFiles(),
++                        options.forceRewriteAllFiles(),
+@@ -308,5 +282,2 @@
+-            if (planner == null) {
+-                appended.forEach(manager::addNewFile);
+-            }
+-            // Force only the selected subset. The planner already considered fresh appends.
+-            manager.triggerCompaction(planner != null);
++            appended.forEach(manager::addNewFile);
++            manager.triggerCompaction(false);
+@@ -476,4 +446,0 @@
+-        // Compaction outputs follow the appended files in the buffer. A rewritten input
+-        // leaves a gap so that spilled positions can keep their original local IDs.
+-        int fileCount = Math.addExact(appended.size(), compacted.after().size());
+-        long firstFileId = context.reserveFileIds(fileCount);
+@@ -482 +449 @@
+-                store.stageBucket(context.tableBucket(), context.baseSnapshotId(), firstFileId)) {
++                store.stageBucket(context.tableBucket(), context.baseSnapshotId())) {
+--- a/fluss-lake/fluss-lake-paimon/src/main/java/org/apache/fluss/lake/paimon/tiering/PaimonLakeTieringFactory.java
++++ b/fluss-lake/fluss-lake-paimon/src/main/java/org/apache/fluss/lake/paimon/tiering/PaimonLakeTieringFactory.java
+@@ -28,2 +27,0 @@
+-import javax.annotation.Nullable;
+-
+@@ -39 +36,0 @@
+-    @Nullable private transient BucketCompactionPlanner planner;
+@@ -49,12 +46 @@
+-            boolean useBucketPlanner =
+-                    Boolean.parseBoolean(
+-                            writerInitContext
+-                                    .tableInfo()
+-                                    .getCustomProperties()
+-                                    .toMap()
+-                                    .get(BucketCompactionPlanner.OPTION));
+-            if (useBucketPlanner && planner == null) {
+-                planner = new BucketCompactionPlanner();
+-            }
+-            return PaimonDeletionVectorWriter.open(
+-                    paimonCatalogProvider, writerInitContext, useBucketPlanner ? planner : null);
++            return PaimonDeletionVectorWriter.open(paimonCatalogProvider, writerInitContext);
+--- a/fluss-lake/fluss-lake-paimon/src/test/java/org/apache/fluss/lake/paimon/tiering/PaimonDeletionVectorTieringITCase.java
++++ b/fluss-lake/fluss-lake-paimon/src/test/java/org/apache/fluss/lake/paimon/tiering/PaimonDeletionVectorTieringITCase.java
+@@ -70 +70 @@
+-import org.junit.jupiter.params.provider.CsvSource;
++import org.junit.jupiter.params.provider.EnumSource;
+@@ -138,3 +138,4 @@
+-    @CsvSource({"COMPACTED,false", "ARROW,false", "ARROW,true"})
+-    void testOffsetOnlyVersionsRetireAfterTiering(LogFormat logFormat, boolean clientArrow)
+-            throws Exception {
++    @EnumSource(
++            value = LogFormat.class,
++            names = {"COMPACTED", "ARROW"})
++    void testOffsetOnlyVersionsRetireAfterTiering(LogFormat logFormat) throws Exception {
+@@ -147,4 +148,5 @@
+-        Map<String, String> custom = new HashMap<>();
+-        custom.put("benchmark.paimon.offset-only", "true");
+-        custom.put("benchmark.paimon.client-arrow", Boolean.toString(clientArrow));
+-        createPkTable(path, 1, properties, custom);
++        createPkTable(
++                path,
++                1,
++                properties,
++                Collections.singletonMap("benchmark.paimon.offset-only", "true"));
+--- a/fluss-lake/fluss-lake-paimon/src/test/java/org/apache/fluss/lake/paimon/tiering/PaimonDeletionVectorWriterTest.java
++++ b/fluss-lake/fluss-lake-paimon/src/test/java/org/apache/fluss/lake/paimon/tiering/PaimonDeletionVectorWriterTest.java
+@@ -296,22 +295,0 @@
+-    void testReclaimAndCompactNewAppendInOneSnapshot() throws Exception {
+-        PaimonWriteResult initial = insertThreeRows();
+-        long base = commit(initial, 3);
+-        List<DataFileMeta> old = increment(initial).newFiles();
+-        info.getProperties().set(ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION, true);
+-        info.getCustomProperties().setString(BucketCompactionPlanner.OPTION, "true");
+-        try (LakeWriter<PaimonWriteResult> writer = newWriter(base)) {
+-            writer.writePositionDeletes(old.get(0).fileName(), LongStream.of(0).iterator());
+-            writer.write(record(3, UPDATE_AFTER, 1));
+-            PaimonWriteResult result = roundTrip(writer.complete(), base, 4).writeResult();
+-            assertThat(result.stagedBucket().getRemovedFiles())
+-                    .containsExactlyInAnyOrder(old.get(0).fileName(), old.get(1).fileName());
+-            List<DataFileMeta> rewritten = increment(result).newFiles();
+-            assertThat(rewritten).extracting(DataFileMeta::rowCount).containsExactly(3L);
+-            assertThat(result.stagedBucket().getFiles().values())
+-                    .containsExactly(rewritten.get(0).fileName());
+-            assertThat(commit(result, 4)).isEqualTo(base + 1);
+-        }
+-        assertRows("1=3", "2=1", "3=2");
+-    }
+-
+-    @Test
+@@ -610,2 +588 @@
+-        return new PaimonDeletionVectorWriter(
+-                catalogProvider.get(), tracked, writerContext(base), null);
++        return new PaimonDeletionVectorWriter(catalogProvider.get(), tracked, writerContext(base));
+--- a/fluss-server/src/main/java/org/apache/fluss/server/kv/KvTablet.java
++++ b/fluss-server/src/main/java/org/apache/fluss/server/kv/KvTablet.java
+@@ -1866,3 +1865,0 @@
+-                    if (offsetOnlyKv != null) {
+-                        offsetOnlyKv.close();
+-                    }
+--- a/fluss-server/src/main/java/org/apache/fluss/server/kv/KvWriteProcessor.java
++++ b/fluss-server/src/main/java/org/apache/fluss/server/kv/KvWriteProcessor.java
+@@ -35 +34,0 @@
+-import org.apache.fluss.record.ArrowUpsertBatch;
+@@ -38 +36,0 @@
+-import org.apache.fluss.record.DefaultKvRecordBatch;
+@@ -42 +39,0 @@
+-import org.apache.fluss.record.MemoryLogRecords;
+@@ -218,15 +215 @@
+-        boolean arrowUpserts =
+-                kvRecords instanceof DefaultKvRecordBatch
+-                        && ((DefaultKvRecordBatch) kvRecords).isArrowUpsert();
+-        if (arrowUpserts) {
+-            checkArgument(
+-                    offsetOnlyKv != null
+-                            && logFormat == LogFormat.ARROW
+-                            && mergeMode == MergeMode.DEFAULT
+-                            && systemRecords.isEmpty()
+-                            && originalPartitionName == null
+-                            && historicalValueLookup == null,
+-                    "Arrow upserts require a plain offset-only Arrow WAL table.");
+-        }
+-        WalBuilder walBuilder =
+-                arrowUpserts ? null : createWalBuilder(writeContext.latestSchemaId, walRowType);
++        WalBuilder walBuilder = createWalBuilder(writeContext.latestSchemaId, walRowType);
+@@ -241,13 +223,0 @@
+-            if (arrowUpserts) {
+-                try (ArrowUpsertBatch arrow =
+-                        new ArrowUpsertBatch((DefaultKvRecordBatch) kvRecords)) {
+-                    MemoryLogRecords wal =
+-                            checkNotNull(offsetOnlyKv)
+-                                    .processArrowUpserts(
+-                                            arrow,
+-                                            schemaGetter,
+-                                            stateAccessor,
+-                                            logEndOffsetOfPrevBatch);
+-                    return appendWal(wal, stateAccessor, logEndOffsetOfPrevBatch);
+-                }
+-            }
+@@ -289 +259,8 @@
+-            return appendWal(walBuilder.build(), stateAccessor, logEndOffsetOfPrevBatch);
++            LogAppendInfo logAppendInfo = logTablet.appendAsLeader(walBuilder.build());
++
++            // if the batch is duplicated, we should truncate the state pre-write
++            // buffer already written.
++            if (logAppendInfo.duplicated()) {
++                stateAccessor.truncateTo(logEndOffsetOfPrevBatch, TruncateReason.DUPLICATED);
++            }
++            return logAppendInfo;
+@@ -321,14 +298,2 @@
+-            if (walBuilder != null) {
+-                walBuilder.deallocate();
+-            }
+-        }
+-    }
+-
+-    private LogAppendInfo appendWal(
+-            MemoryLogRecords wal, KvStateAccessor stateAccessor, long firstOffset)
+-            throws Exception {
+-        LogAppendInfo info = logTablet.appendAsLeader(wal);
+-        if (info.duplicated()) {
+-            stateAccessor.truncateTo(firstOffset, TruncateReason.DUPLICATED);
+-        }
+-        return info;
++            walBuilder.deallocate();
++        }
+--- a/fluss-server/src/main/java/org/apache/fluss/server/kv/OffsetOnlyKv.java
++++ b/fluss-server/src/main/java/org/apache/fluss/server/kv/OffsetOnlyKv.java
+@@ -21 +20,0 @@
+-import org.apache.fluss.metadata.SchemaGetter;
+@@ -23,3 +21,0 @@
+-import org.apache.fluss.record.ArrowReadPlan;
+-import org.apache.fluss.record.ArrowUpsertBatch;
+-import org.apache.fluss.record.ChangeType;
+@@ -28,2 +23,0 @@
+-import org.apache.fluss.record.LogRecordReadContext;
+-import org.apache.fluss.record.MemoryLogRecords;
+@@ -31,4 +24,0 @@
+-import org.apache.fluss.row.ProjectedRow;
+-import org.apache.fluss.row.arrow.ArrowReader;
+-import org.apache.fluss.row.columnar.ColumnarRow;
+-import org.apache.fluss.row.encode.KeyEncoder;
+@@ -39 +28,0 @@
+-import org.apache.fluss.utils.Projection;
+@@ -42 +30,0 @@
+-import javax.annotation.Nullable;
+@@ -53 +40,0 @@
+-import static org.apache.fluss.utils.Preconditions.checkArgument;
+@@ -60 +47 @@
+-    static final String OPTION = ArrowUpsertBatch.OFFSET_ONLY_OPTION;
++    static final String OPTION = "benchmark.paimon.offset-only";
+@@ -66,2 +52,0 @@
+-    @Nullable private LogRecordReadContext keyContext;
+-    @Nullable private KeyEncoder keyEncoder;
+@@ -69 +53,0 @@
+-    private final boolean acceptsArrowUpserts;
+@@ -81,3 +64,0 @@
+-        this.acceptsArrowUpserts =
+-                Boolean.parseBoolean(
+-                        table.getCustomProperties().toMap().get(ArrowUpsertBatch.OPTION));
+@@ -120,65 +100,0 @@
+-    }
+-
+-    /** Called under the tablet write lock. The full payload stays compressed throughout. */
+-    MemoryLogRecords processArrowUpserts(
+-            ArrowUpsertBatch arrow,
+-            SchemaGetter schemaGetter,
+-            KvStateAccessor state,
+-            long firstOffset)
+-            throws IOException {
+-        checkArgument(acceptsArrowUpserts, "Unexpected Arrow KV batch.");
+-        if (keyContext == null) {
+-            int[] keys =
+-                    table.getPhysicalPrimaryKeys().stream()
+-                            .mapToInt(table.getRowType()::getFieldIndex)
+-                            .toArray();
+-            keyEncoder =
+-                    KeyEncoder.ofPrimaryKeyEncoder(
+-                            table.getRowType(),
+-                            table.getPhysicalPrimaryKeys(),
+-                            table.getTableConfig(),
+-                            table.isDefaultBucketKey());
+-            // As with remote log reads, the IPC input still contains every column.
+-            keyContext =
+-                    LogRecordReadContext.createReadContext(
+-                            table,
+-                            true,
+-                            LogRecordReadContext.SchemaResolution.TARGET,
+-                            Projection.of(keys),
+-                            schemaGetter,
+-                            null);
+-        }
+-        ArrowReadPlan plan = keyContext.getArrowReadPlan(schemaId());
+-        try {
+-            ArrowReader reader = arrow.loadKeys(plan);
+-            ColumnarRow row = reader.read(0);
+-            ProjectedRow projection = plan.createOutputRow();
+-            // Preserve input order so a repeated key sees earlier updates in this same batch.
+-            for (int i = 0; i < reader.getRowCount(); i++) {
+-                row.setRowId(i);
+-                Key key =
+-                        state.encodeKey(
+-                                keyEncoder.encodeKey(
+-                                        projection == null ? row : projection.replaceRow(row)),
+-                                null);
+-                long previous = lookupVersionOffset(key);
+-                long offset = firstOffset + i;
+-                if (previous == NO_SUPERSEDED_VERSION) {
+-                    arrow.setChangeType(i, ChangeType.INSERT);
+-                    state.insert(key, encode(offset), offset);
+-                } else {
+-                    arrow.setChangeType(i, ChangeType.UPDATE_AFTER);
+-                    state.update(key, encode(offset), offset, previous);
+-                }
+-            }
+-            return arrow.wal();
+-        } finally {
+-            plan.clear();
+-        }
+-    }
+-
+-    void close() {
+-        if (keyContext != null) {
+-            keyContext.close();
+-            keyContext = null;
+-        }

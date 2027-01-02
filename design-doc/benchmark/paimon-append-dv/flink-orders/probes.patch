@@ -1,0 +1,436 @@
+--- a/cn/PaimonDeletionVectorWriter.java
++++ b/cn/PaimonDeletionVectorWriter.java
+@@ -102 +102 @@
+-    @Nullable private final BucketCompactionPlanner planner;
++    private final BucketCompactionPlanner planner;
+@@ -119,4 +119 @@
+-            PaimonCatalogProvider provider,
+-            WriterInitContext context,
+-            @Nullable BucketCompactionPlanner planner)
+-            throws IOException {
++            PaimonCatalogProvider provider, WriterInitContext context, BucketCompactionPlanner planner) throws IOException {
+@@ -145,5 +142,5 @@
+-    PaimonDeletionVectorWriter(
+-            Catalog catalog,
+-            FileStoreTable table,
+-            WriterInitContext context,
+-            @Nullable BucketCompactionPlanner planner) {
++    PaimonDeletionVectorWriter(Catalog catalog, FileStoreTable table, WriterInitContext context) {
++        this(catalog, table, context, new BucketCompactionPlanner());
++    }
++
++    private PaimonDeletionVectorWriter(Catalog catalog, FileStoreTable table, WriterInitContext context, BucketCompactionPlanner planner) {
+@@ -271,6 +267,0 @@
+-    private long deletedRowCount(String name) {
+-        DeletionVector vector =
+-                deletes == null ? null : deletes.deletionVectorOf(name).orElse(null);
+-        return vector == null ? 0 : vector.getCardinality();
+-    }
+-
+@@ -280,12 +271,8 @@
+-        if (planner != null) {
+-            restored =
+-                    planner.plan(
+-                            context.tableBucket(),
+-                            options,
+-                            restored,
+-                            appended,
+-                            this::deletedRowCount);
+-            if (restored.isEmpty()) {
+-                return new CompactResult();
+-            }
+-        }
++        List<DataFileMeta> selected = planner.plan(context.tableBucket(), options, restored, appended,
++                    name -> deletes == null ? 0L : deletes.deletionVectorOf(name)
++                            .map(dv -> (long) dv.getCardinality()).orElse(0L));
++        if (selected.isEmpty()) {
++            return new CompactResult();
++        }
++        final long smallLimit = options.compactionFileSize(false);
++        final int threshold = (int) Math.round(options.compactionDeleteRatioThreshold() * 100);
+@@ -300 +287 @@
+-                        restored,
++                        selected,
+@@ -306 +293,28 @@
+-                        inputs -> rewriteFiles(inputs, appended),
++                        inputs -> {
++                            long bytes = 0L;
++                            long rows = 0L;
++                            long deleted = 0L;
++                            long maxBytes = 0L;
++                            int smallInputs = 0;
++                            int largeInputs = 0;
++                            checkState(inputs.size()==selected.size() && inputs.containsAll(selected), "Inputs changed");
++                            for (DataFileMeta f : inputs) {
++                                DeletionVector dv = deletes == null ? null
++                                        : deletes.deletionVectorOf(f.fileName()).orElse(null);
++                                long count = dv == null ? 0L : dv.getCardinality();
++                                if (f.fileSize() < smallLimit) {
++                                    smallInputs++;
++                                } else {
++                                    largeInputs++;
++                                    checkState(count > 0, "Clean large file");
++                                }
++                                bytes += f.fileSize();
++                                rows += f.rowCount();
++                                deleted += count;
++                                maxBytes = Math.max(maxBytes, f.fileSize());
++                            }
++                            System.err.println("PICK," + context.baseSnapshotId() + "," + threshold
++                                    + "," + (largeInputs == 0 ? "small" : (smallInputs > 0 ? "mixed" : "reclaim")) + "," + inputs.size()
++                                    + "," + bytes + "," + maxBytes + "," + rows + "," + deleted);
++                            return rewriteFiles(inputs, appended);
++                        },
+@@ -308,5 +322 @@
+-            if (planner == null) {
+-                appended.forEach(manager::addNewFile);
+-            }
+-            // Force only the selected subset. The planner already considered fresh appends.
+-            manager.triggerCompaction(planner != null);
++            manager.triggerCompaction(true);
+--- a/overrides/org/apache/fluss/client/table/writer/UpsertWriterImpl.java
++++ b/overrides/org/apache/fluss/client/table/writer/UpsertWriterImpl.java
+@@ -24 +23,0 @@
+-import org.apache.fluss.metadata.ChangelogImage;
+@@ -26,0 +26 @@
++import org.apache.fluss.metadata.ChangelogImage;
+@@ -96,16 +96,6 @@
+-        this.arrowUpserts =
+-                targetColumns == null
+-                        && mergeMode == MergeMode.DEFAULT
+-                        && kvFormat == KvFormat.COMPACTED
+-                        && tableInfo.getTableConfig().getLogFormat() == LogFormat.ARROW
+-                        && tableInfo.getTableConfig().getChangelogImage() == ChangelogImage.WAL
+-                        && Boolean.parseBoolean(
+-                                tableInfo
+-                                        .getCustomProperties()
+-                                        .toMap()
+-                                        .get(ArrowUpsertBatch.OFFSET_ONLY_OPTION))
+-                        && Boolean.parseBoolean(
+-                                tableInfo
+-                                        .getCustomProperties()
+-                                        .toMap()
+-                                        .get(ArrowUpsertBatch.OPTION));
++        this.arrowUpserts = targetColumns == null && mergeMode == MergeMode.DEFAULT
++                && kvFormat == KvFormat.COMPACTED
++                && tableInfo.getTableConfig().getLogFormat() == LogFormat.ARROW
++                && tableInfo.getTableConfig().getChangelogImage() == ChangelogImage.WAL
++                && Boolean.parseBoolean(tableInfo.getCustomProperties().toMap().get("benchmark.paimon.offset-only"))
++                && Boolean.parseBoolean(tableInfo.getCustomProperties().toMap().get(ArrowUpsertBatch.OPTION));
+@@ -214,2 +204 @@
+-                    WriteRecord.forArrowUpsert(
+-                            tableInfo, getPhysicalPath(row), row, key, bucketKey),
++                    WriteRecord.forArrowUpsert(tableInfo, getPhysicalPath(row), row, key, bucketKey),
+--- a/overrides/org/apache/fluss/client/write/KvWriteBatch.java
++++ b/overrides/org/apache/fluss/client/write/KvWriteBatch.java
+@@ -61 +60,0 @@
+-    /** Creates a KV batch. Only full-row Arrow upserts borrow a pooled column writer. */
+@@ -75,2 +74,19 @@
+-            long createdMs,
+-            @Nullable ArrowWriter arrowWriter) {
++            long createdMs) {
++        this(tableId, bucketId, bucketCount, physicalTablePath, schemaId, kvFormat, writeLimit,
++                outputView, targetColumns, mergeMode, isHistoricalPartition, hasMutationType, createdMs, null);
++    }
++
++    KvWriteBatch(
++            long tableId,
++            int bucketId,
++            int bucketCount,
++            PhysicalTablePath physicalTablePath,
++            int schemaId,
++            KvFormat kvFormat,
++            int writeLimit,
++            AbstractPagedOutputView outputView,
++            @Nullable int[] targetColumns,
++            MergeMode mergeMode,
++            boolean isHistoricalPartition,
++            boolean hasMutationType,
++            long createdMs, @Nullable ArrowWriter arrowWriter) {
+@@ -170,2 +185,0 @@
+-        checkArgument(
+-                arrowWriter == null || isClosed(), "Close the Arrow KV batch before sending it.");
+@@ -184,3 +197,0 @@
+-            } catch (IOException | RuntimeException e) {
+-                recordsBuilder.abort();
+-                throw e;
+--- a/overrides/org/apache/fluss/client/write/RecordAccumulator.java
++++ b/overrides/org/apache/fluss/client/write/RecordAccumulator.java
+@@ -1325,5 +1325,2 @@
+-                                ? arrowWriterPool.getOrCreateWriter(
+-                                        tableInfo.getTableId(),
+-                                        schemaId,
+-                                        writeLimit,
+-                                        tableInfo.getRowType(),
++                                ? arrowWriterPool.getOrCreateWriter(tableInfo.getTableId(), schemaId,
++                                        writeLimit, tableInfo.getRowType(),
+--- a/overrides/org/apache/fluss/client/write/WriteRecord.java
++++ b/overrides/org/apache/fluss/client/write/WriteRecord.java
+@@ -218,3 +218 @@
+-    /**
+-     * Full-row upsert for the offset-only benchmark. The key is projected from Arrow on receipt.
+-     */
++    /** Full-row upsert for the offset-only benchmark. The key is projected from Arrow on receipt. */
+@@ -222,17 +220,5 @@
+-            TableInfo tableInfo,
+-            PhysicalTablePath tablePath,
+-            InternalRow row,
+-            byte[] key,
+-            byte[] bucketKey) {
+-        return new WriteRecord(
+-                tableInfo,
+-                tablePath,
+-                key,
+-                bucketKey,
+-                row,
+-                WriteFormat.ARROW_KV,
+-                null,
+-                -1,
+-                MergeMode.DEFAULT,
+-                null,
+-                null);
++            TableInfo tableInfo, PhysicalTablePath tablePath, InternalRow row,
++            byte[] key, byte[] bucketKey) {
++        return new WriteRecord(
++                tableInfo, tablePath, key, bucketKey, row, WriteFormat.ARROW_KV,
++                null, -1, MergeMode.DEFAULT, null, null);
+--- a/overrides/org/apache/fluss/flink/tiering/source/TieringSplitReader.java
++++ b/overrides/org/apache/fluss/flink/tiering/source/TieringSplitReader.java
+@@ -294,0 +295,3 @@
++    private static final java.lang.management.ThreadMXBean CPU_METER =
++            java.lang.management.ManagementFactory.getThreadMXBean();
++
+@@ -314 +317,2 @@
+-        if (useRecordBatchPath()) {
++        if (useRecordBatchPath() && !Boolean.parseBoolean(System.getProperty("forceRow", "false"))) {
++            long readStart = CPU_METER.getCurrentThreadCpuTime();
+@@ -317,0 +322,2 @@
++                long elapsed = CPU_METER.getCurrentThreadCpuTime() - readStart;
++                System.err.println("ARROW_CPU," + System.getProperty("probe.window") + "," + elapsed);
+@@ -329,0 +336 @@
++            long startPollNs = CPU_METER.getCurrentThreadCpuTime();
+@@ -330,0 +338,2 @@
++            long elapsedPollNs = CPU_METER.getCurrentThreadCpuTime() - startPollNs;
++            System.err.println("READ_CPU,"+System.getProperty("probe.window")+","+elapsedPollNs);
+--- a/overrides/org/apache/fluss/flink/tiering/source/enumerator/TieringSourceEnumerator.java
++++ b/overrides/org/apache/fluss/flink/tiering/source/enumerator/TieringSourceEnumerator.java
+@@ -124,0 +125,17 @@
++    // Single-table benchmark only. Keep periodic completion heartbeats, but let the
++    // parent explicitly release one table assignment per fully acknowledged batch.
++    private static volatile TieringSourceEnumerator activeEnumerator;
++    private static final java.util.concurrent.atomic.AtomicBoolean armed =
++            new java.util.concurrent.atomic.AtomicBoolean();
++
++    public static boolean allowOneRound() {
++        TieringSourceEnumerator enumerator = activeEnumerator;
++        if (!armed.compareAndSet(false, true)) {
++            throw new IllegalStateException("Round still armed");
++        }
++        if (enumerator != null) {
++            enumerator.context.runInCoordinatorThread(() -> enumerator.requestTableAndAssign(0));
++        }
++        return enumerator != null;
++    }
++
+@@ -245,0 +263 @@
++        activeEnumerator = this;
+@@ -505 +523 @@
+-        if (pendingSplits.isEmpty() && !readersAwaitingSplit.isEmpty()) {
++        if (armed.get() && pendingSplits.isEmpty() && !readersAwaitingSplit.isEmpty()) {
+@@ -510,0 +529 @@
++                armed.set(false);
+--- a/overrides/org/apache/fluss/record/ArrowUpsertBatch.java
++++ b/overrides/org/apache/fluss/record/ArrowUpsertBatch.java
+@@ -34,3 +34,3 @@
+- * <p>The client sends [KV header][reserved WAL header][one byte per row][Arrow IPC]. The leader
+- * fills the reserved region and appends synchronously before releasing the request. The primary key
+- * projection and the WAL share the same compressed IPC payload.
++ * <p>The client sends [KV header][reserved WAL header][one byte per row][Arrow IPC].
++ * The leader fills the reserved region and appends synchronously before releasing the request.
++ * The primary key projection and the WAL share the same compressed IPC payload.
+@@ -40,3 +39,0 @@
+-    /** Experimental table options for offset-only state and client-side encoding. */
+-    public static final String OFFSET_ONLY_OPTION = "benchmark.paimon.offset-only";
+-
+@@ -58,8 +55,3 @@
+-        checkArgument(
+-                batch.isArrowUpsert()
+-                        && !batch.hasMutationType()
+-                        && count > 0
+-                        && length > HEADER
+-                        && count < length - HEADER
+-                        && length <= segment.size() - start
+-                        && !segment.wrap(start, length).isReadOnly(),
++        checkArgument(batch.isArrowUpsert() && !batch.hasMutationType() && count > 0
++                && length > HEADER && count < length - HEADER
++                && length <= segment.size() - start && !segment.wrap(start, length).isReadOnly(),
+@@ -74,2 +66 @@
+-        segment.putInt(
+-                start + LogRecordBatchFormat.batchSequenceOffset(MAGIC), batch.batchSequence());
++        segment.putInt(start + LogRecordBatchFormat.batchSequenceOffset(MAGIC), batch.batchSequence());
+@@ -86,3 +77 @@
+-        ArrowReader reader = plan.load(segment, start + prefix, length - prefix);
+-        checkArgument(reader.getRowCount() == count, "Arrow KV row count mismatch.");
+-        return reader;
++        return plan.load(segment, start + prefix, length - prefix);
+@@ -107,2 +96 @@
+-        // Restore the reserved bytes for retry, including the offset and timestamp set by
+-        // LogTablet.
++        // Restore the reserved bytes for retry, including the offset and timestamp set by LogTablet.
+--- a/overrides/org/apache/fluss/record/DefaultKvRecordBatch.java
++++ b/overrides/org/apache/fluss/record/DefaultKvRecordBatch.java
+@@ -93 +92,0 @@
+-
+--- a/overrides/org/apache/fluss/record/KvRecordBatchBuilder.java
++++ b/overrides/org/apache/fluss/record/KvRecordBatchBuilder.java
+@@ -258,7 +258,2 @@
+-        checkArgument(
+-                !aborted
+-                        && !isClosed
+-                        && currentRecordNumber == 0
+-                        && !hasMutationType
+-                        && writer.getRecordsCount() > 0,
+-                "Expected a fresh KV batch and non-empty Arrow data.");
++        checkArgument(!aborted && !isClosed && currentRecordNumber == 0 && !hasMutationType
++                && writer.getRecordsCount() > 0, "Expected a fresh KV batch and non-empty Arrow data.");
+--- a/overrides/org/apache/fluss/server/kv/KvWriteProcessor.java
++++ b/overrides/org/apache/fluss/server/kv/KvWriteProcessor.java
+@@ -38,0 +39 @@
++import org.apache.fluss.record.MemoryLogRecords;
+@@ -42 +42,0 @@
+-import org.apache.fluss.record.MemoryLogRecords;
+@@ -218,3 +218,2 @@
+-        boolean arrowUpserts =
+-                kvRecords instanceof DefaultKvRecordBatch
+-                        && ((DefaultKvRecordBatch) kvRecords).isArrowUpsert();
++        boolean arrowUpserts = kvRecords instanceof DefaultKvRecordBatch
++                && ((DefaultKvRecordBatch) kvRecords).isArrowUpsert();
+@@ -222,7 +221,3 @@
+-            checkArgument(
+-                    offsetOnlyKv != null
+-                            && logFormat == LogFormat.ARROW
+-                            && mergeMode == MergeMode.DEFAULT
+-                            && systemRecords.isEmpty()
+-                            && originalPartitionName == null
+-                            && historicalValueLookup == null,
++            checkArgument(offsetOnlyKv != null && logFormat == LogFormat.ARROW
++                    && mergeMode == MergeMode.DEFAULT && systemRecords.isEmpty()
++                    && originalPartitionName == null && historicalValueLookup == null,
+@@ -231,2 +226 @@
+-        WalBuilder walBuilder =
+-                arrowUpserts ? null : createWalBuilder(writeContext.latestSchemaId, walRowType);
++        WalBuilder walBuilder = arrowUpserts ? null : createWalBuilder(writeContext.latestSchemaId, walRowType);
+@@ -242,9 +236,3 @@
+-                try (ArrowUpsertBatch arrow =
+-                        new ArrowUpsertBatch((DefaultKvRecordBatch) kvRecords)) {
+-                    MemoryLogRecords wal =
+-                            checkNotNull(offsetOnlyKv)
+-                                    .processArrowUpserts(
+-                                            arrow,
+-                                            schemaGetter,
+-                                            stateAccessor,
+-                                            logEndOffsetOfPrevBatch);
++                try (ArrowUpsertBatch arrow = new ArrowUpsertBatch((DefaultKvRecordBatch) kvRecords)) {
++                    MemoryLogRecords wal = checkNotNull(offsetOnlyKv).processArrowUpserts(
++                            arrow, kvRecords.getRecordCount(), schemaGetter, stateAccessor, logEndOffsetOfPrevBatch);
+@@ -327,2 +315 @@
+-    private LogAppendInfo appendWal(
+-            MemoryLogRecords wal, KvStateAccessor stateAccessor, long firstOffset)
++    private LogAppendInfo appendWal(MemoryLogRecords wal, KvStateAccessor stateAccessor, long firstOffset)
+--- a/overrides/org/apache/fluss/server/kv/OffsetOnlyKv.java
++++ b/overrides/org/apache/fluss/server/kv/OffsetOnlyKv.java
+@@ -20,0 +21 @@
++import org.apache.fluss.metadata.TableInfo;
+@@ -22 +22,0 @@
+-import org.apache.fluss.metadata.TableInfo;
+@@ -24 +23,0 @@
+-import org.apache.fluss.record.ArrowUpsertBatch;
+@@ -26,2 +24,0 @@
+-import org.apache.fluss.record.KeyRecordBatch;
+-import org.apache.fluss.record.KvRecordBatch;
+@@ -30 +27 @@
+-import org.apache.fluss.row.BinaryRow;
++import org.apache.fluss.record.ArrowUpsertBatch;
+@@ -34,0 +32,4 @@
++import org.apache.fluss.utils.Projection;
++import org.apache.fluss.record.KeyRecordBatch;
++import org.apache.fluss.record.KvRecordBatch;
++import org.apache.fluss.row.BinaryRow;
+@@ -39 +39,0 @@
+-import org.apache.fluss.utils.Projection;
+@@ -60 +60 @@
+-    static final String OPTION = ArrowUpsertBatch.OFFSET_ONLY_OPTION;
++    static final String OPTION = "benchmark.paimon.offset-only";
+@@ -69 +68,0 @@
+-    private final boolean acceptsArrowUpserts;
+@@ -81,3 +79,0 @@
+-        this.acceptsArrowUpserts =
+-                Boolean.parseBoolean(
+-                        table.getCustomProperties().toMap().get(ArrowUpsertBatch.OPTION));
+@@ -124,6 +120,4 @@
+-            ArrowUpsertBatch arrow,
+-            SchemaGetter schemaGetter,
+-            KvStateAccessor state,
+-            long firstOffset)
+-            throws IOException {
+-        checkArgument(acceptsArrowUpserts, "Unexpected Arrow KV batch.");
++            ArrowUpsertBatch arrow, int count, SchemaGetter schemaGetter,
++            KvStateAccessor state, long firstOffset) throws IOException {
++        checkArgument(Boolean.parseBoolean(table.getCustomProperties().toMap()
++                .get(ArrowUpsertBatch.OPTION)), "Unexpected Arrow KV batch.");
+@@ -131,10 +125,4 @@
+-            int[] keys =
+-                    table.getPhysicalPrimaryKeys().stream()
+-                            .mapToInt(table.getRowType()::getFieldIndex)
+-                            .toArray();
+-            keyEncoder =
+-                    KeyEncoder.ofPrimaryKeyEncoder(
+-                            table.getRowType(),
+-                            table.getPhysicalPrimaryKeys(),
+-                            table.getTableConfig(),
+-                            table.isDefaultBucketKey());
++            int[] keys = table.getPhysicalPrimaryKeys().stream()
++                    .mapToInt(table.getRowType()::getFieldIndex).toArray();
++            keyEncoder = KeyEncoder.ofPrimaryKeyEncoder(table.getRowType(),
++                    table.getPhysicalPrimaryKeys(), table.getTableConfig(), table.isDefaultBucketKey());
+@@ -142,8 +130,2 @@
+-            keyContext =
+-                    LogRecordReadContext.createReadContext(
+-                            table,
+-                            true,
+-                            LogRecordReadContext.SchemaResolution.TARGET,
+-                            Projection.of(keys),
+-                            schemaGetter,
+-                            null);
++            keyContext = LogRecordReadContext.createReadContext(table, true,
++                    LogRecordReadContext.SchemaResolution.TARGET, Projection.of(keys), schemaGetter, null);
+@@ -151,0 +134 @@
++        ArrowReader reader = arrow.loadKeys(plan);
+@@ -153 +136 @@
+-            ArrowReader reader = arrow.loadKeys(plan);
++            checkArgument(reader.getRowCount() == count, "Arrow KV row count mismatch.");
+@@ -157 +140 @@
+-            for (int i = 0; i < reader.getRowCount(); i++) {
++            for (int i = 0; i < count; i++) {
+@@ -159,5 +142,2 @@
+-                Key key =
+-                        state.encodeKey(
+-                                keyEncoder.encodeKey(
+-                                        projection == null ? row : projection.replaceRow(row)),
+-                                null);
++                Key key = state.encodeKey(keyEncoder.encodeKey(
++                        projection == null ? row : projection.replaceRow(row)), null);
+--- a/overrides/org/apache/fluss/utils/UnshadedArrowReadUtils.java
++++ b/overrides/org/apache/fluss/utils/UnshadedArrowReadUtils.java
+@@ -100,0 +101,9 @@
++            int win=Integer.getInteger("probe.window",-1);
++            if(win==27 || win==25 || win==26) {
++                byte[] bytes=new byte[arrowBatchBuffer.remaining()];
++                arrowBatchBuffer.duplicate().get(bytes);
++                try(java.io.DataOutputStream dst=new java.io.DataOutputStream(new java.io.FileOutputStream("ipc-"+win+".bin",true))){
++                    dst.writeInt(bytes.length);
++                    dst.write(bytes);
++                }
++            }
+@@ -104,0 +114 @@
++                System.err.println("IPC_BYTES,"+win+","+batch.getLength()+","+arrowLength+","+batch.getBodyCompression().getCodec());
